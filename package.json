@@ -1,0 +1,20 @@
+{
+  "name": "qual-coding",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "dev": "node --watch --disable-warning=ExperimentalWarning server.js"
+  },
+  "license": "MIT",
+  "description": "Collaborative qualitative coding: upload docs, highlight & tag, merge tags into a codebook",
+  "dependencies": {
+    "express": "^5.1.0",
+    "mammoth": "^1.11.0"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "private": true
+}
