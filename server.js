@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import mammoth from 'mammoth';
+import { buildDataset, computeCooccurrence, computeIRR, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const PASSCODE = process.env.PASSCODE || '';
@@ -304,7 +305,7 @@ api('post', '/codes/:id/merge', req => {
 // ---------- exports ----------
 const csvCell = v => {
   let s = String(v ?? '');
-  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+  if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
   return '"' + s.replace(/"/g, '""') + '"';
 };
 const sendCsv = (res, name, header, rows) => {
@@ -350,6 +351,65 @@ api('get', '/export/excerpts.csv', (req, res) => {
     all(`${ANN_SQL} ORDER BY d.title COLLATE NOCASE, a.start_pos`).map(a => [
       a.doc_title, a.coder, a.tag, a.code ?? '', codes.get(codes.get(a.code_id)?.parent_id)?.name ?? '',
       a.quote, a.memo, a.start_pos, a.end_pos, a.created_at]));
+});
+
+// ---------- analysis (IRR + co-occurrence) ----------
+api('get', '/analysis/options', () => ({
+  coders: all(`SELECT u.id, u.name, COUNT(a.id) AS annotations, COUNT(DISTINCT a.doc_id) AS documents
+    FROM users u JOIN annotations a ON a.user_id = u.id GROUP BY u.id ORDER BY u.name COLLATE NOCASE`),
+  documents: all(`SELECT d.id, d.title, COUNT(DISTINCT a.user_id) AS coders
+    FROM documents d LEFT JOIN annotations a ON a.doc_id = d.id GROUP BY d.id ORDER BY d.title COLLATE NOCASE`),
+  codes: one('SELECT COUNT(*) AS n FROM codes').n,
+}));
+
+function runAnalysis(q) {
+  const by = GROUPINGS.includes(q.by) ? q.by : 'code';
+  const unit = UNITS.includes(q.unit) ? q.unit : 'sentence';
+  const ids = v => (v === undefined ? null : String(v).split(',').filter(Boolean).map(Number).filter(Number.isInteger));
+  const coderIds = ids(q.coders), docIds = ids(q.docs);
+  const bootstrap = Math.max(0, Math.min(5000, Math.floor(Number(q.bootstrap ?? 1000)) || 0));
+  const coders = all(`SELECT DISTINCT u.id, u.name FROM users u JOIN annotations a ON a.user_id = u.id
+    ORDER BY u.name COLLATE NOCASE`).filter(c => !coderIds || coderIds.includes(c.id));
+  if (coders.length > MAX_CODERS) fail(400, `Select at most ${MAX_CODERS} coders`);
+  const docs = all('SELECT id, title, content FROM documents ORDER BY title COLLATE NOCASE').filter(d => !docIds || docIds.includes(d.id));
+  const ds = buildDataset({
+    docs, coders, by, unit,
+    anns: all('SELECT doc_id, user_id, tag_id, start_pos, end_pos FROM annotations'),
+    tags: all('SELECT id, name, color, code_id FROM tags'),
+    codes: all('SELECT id, name, color, parent_id FROM codes'),
+  });
+  return {
+    settings: { by, unit, bootstrap }, coders,
+    documents: ds.docs.map(d => ({ id: d.id, title: d.title, units: d.units })),
+    n_units: ds.units.length,
+    irr: computeIRR(ds, { bootstrap }),
+    cooccurrence: computeCooccurrence(ds),
+  };
+}
+const num = v => (v == null || !Number.isFinite(v) ? '' : Number(v.toPrecision(6)));
+
+api('get', '/analysis', req => runAnalysis(req.query));
+api('get', '/analysis/irr.csv', (req, res) => {
+  const r = runAnalysis(req.query), irr = r.irr || fail(400, 'Inter-rater reliability needs at least two coders');
+  const kName = irr.method === 'cohen' ? "Cohen's kappa" : "Fleiss' kappa";
+  const row = (name, x, per) => [
+    name, x.units ?? '', x.units_coded ?? '', ...per, num(x.agreement), num(x.kappa?.kappa), num(x.kappa?.se0), num(x.kappa?.z),
+    num(x.kappa?.p), num(x.ci?.kappa?.[0]), num(x.ci?.kappa?.[1]), num(x.alpha), num(x.ci?.alpha?.[0]), num(x.ci?.alpha?.[1]),
+    num(x.ci?.alpha_below_667), x.disagreements ?? ''];
+  sendCsv(res, 'irr.csv',
+    ['Category', 'Units (2+ coders)', 'Units coded by anyone', ...r.coders.map(c => `Share coded: ${c.name}`), 'Pairwise agreement',
+      kName, `${kName} SE (H0)`, 'z', 'p (H0: kappa = 0)', 'Kappa 95% CI low', 'Kappa 95% CI high', "Krippendorff's alpha",
+      'Alpha 95% CI low', 'Alpha 95% CI high', 'P(alpha < .667)', 'Disagreement units'],
+    [...irr.rows.map(x => row(x.name, x, x.per_coder.map(c => num(c.rate)))),
+      row('(pooled across categories)', irr.pooled, r.coders.map(() => ''))]);
+});
+api('get', '/analysis/cooccurrence.csv', (req, res) => {
+  const co = runAnalysis(req.query).cooccurrence || fail(400, 'Co-occurrence needs sentence or paragraph units');
+  sendCsv(res, 'cooccurrence.csv',
+    ['Code A', 'Code B', 'Both', 'A only', 'B only', 'Neither', 'Expected both', 'Lift', 'Jaccard', 'Phi', 'Odds ratio',
+      'OR uses +0.5 correction', 'Fisher p', 'BH q'],
+    co.pairs.map(p => [p.a.name, p.b.name, p.both, p.a_only, p.b_only, p.neither, num(p.expected), num(p.lift), num(p.jaccard),
+      num(p.phi), num(p.odds_ratio), p.odds_ratio_corrected ? 'yes' : 'no', num(p.p), num(p.q)]));
 });
 
 app.use('/api', (err, req, res, next) => {

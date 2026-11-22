@@ -4,7 +4,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server.js",
-    "dev": "node --watch --disable-warning=ExperimentalWarning server.js"
+    "dev": "node --watch --disable-warning=ExperimentalWarning server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test"
   },
   "license": "MIT",
   "description": "Collaborative qualitative coding: upload docs, highlight & tag, merge tags into a codebook",
