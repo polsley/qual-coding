@@ -47,7 +47,7 @@ function toast(msg, ok = false) {
 window.addEventListener('unhandledrejection', e => { if (!e.reason?.silent) toast(e.reason?.message || String(e.reason)); });
 
 async function api(method, url, body) {
-  const r = await fetch('/api' + url, {
+  const r = await fetch('api' + url, {
     method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined,
   });
   const data = r.headers.get('content-type')?.includes('json') ? await r.json() : null;
@@ -84,7 +84,7 @@ async function showLogin() {
   me = null;
   cleanup?.();
   topbar.hidden = true;
-  const cfg = await fetch('/api/config').then(r => r.json());
+  const cfg = await fetch('api/config').then(r => r.json());
   const name = h('input', { required: true, autofocus: true, autocomplete: 'name', placeholder: 'e.g. Maria' });
   const pass = cfg.passcodeRequired && h('input', { type: 'password', required: true });
   const err = h('p', { class: 'error' });
@@ -427,9 +427,9 @@ async function codebookView() {
     h('div', { class: 'row' },
       h('h2', {}, 'Review & Codebook'), h('div', { class: 'spacer' }),
       h('button', { onclick: () => load() }, 'Refresh'),
-      h('a', { class: 'button', href: '/api/export/codebook.csv' }, 'Codebook CSV'),
-      h('a', { class: 'button', href: '/api/export/codebook.json' }, 'Codebook JSON'),
-      h('a', { class: 'button', href: '/api/export/excerpts.csv' }, 'All excerpts CSV')),
+      h('a', { class: 'button', href: 'api/export/codebook.csv' }, 'Codebook CSV'),
+      h('a', { class: 'button', href: 'api/export/codebook.json' }, 'Codebook JSON'),
+      h('a', { class: 'button', href: 'api/export/excerpts.csv' }, 'All excerpts CSV')),
     h('p', { class: 'muted' }, 'Everyone’s tags are listed on the left. Select tags (or drag them) onto a code to merge them. Drag a code onto another code to nest it. Click any tag or code to read its excerpts.'),
     cols));
 
@@ -873,7 +873,7 @@ async function analysisView() {
     const kName = irr.method === 'cohen' ? 'Cohen’s κ' : 'Fleiss’ κ';
     return h('section', { class: 'card' },
       h('div', { class: 'col-head' }, h('h3', {}, 'Inter-rater reliability'),
-        h('a', { class: 'button small', href: '/api/analysis/irr.csv?' + qs }, 'Download CSV')),
+        h('a', { class: 'button small', href: 'api/analysis/irr.csv?' + qs }, 'Download CSV')),
       h('div', { class: 'row small' },
         h('span', { class: 'legend good' }, 'α ≥ .800 reliable'), h('span', { class: 'legend ok' }, '.667–.800 tentative'),
         h('span', { class: 'legend low' }, '< .667 low'), h('div', { class: 'spacer' }),
@@ -934,7 +934,7 @@ async function analysisView() {
     const shown = pairs.slice(0, 200);
     return h('section', { class: 'card' },
       h('div', { class: 'col-head' }, h('h3', {}, 'Code co-occurrence'),
-        h('a', { class: 'button small', href: '/api/analysis/cooccurrence.csv?' + qs }, 'Download CSV')),
+        h('a', { class: 'button small', href: 'api/analysis/cooccurrence.csv?' + qs }, 'Download CSV')),
       h('p', { class: 'muted small' }, `A ${UNIT_LABEL[r.settings.unit]} has a category if any selected coder applied it there. Lift > 1 means the two categories appear together more often than expected by chance; p is Fisher’s exact test and q is the Benjamini–Hochberg corrected value across all ${co.pairs.length} pairs.`),
       h('details', {}, h('summary', {}, 'Category frequencies'),
         h('div', { class: 'table-wrap' }, h('table', { class: 'stats' },

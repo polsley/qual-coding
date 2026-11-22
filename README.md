@@ -38,6 +38,24 @@ docker build -t qual-coding .
 docker run -d -p 3000:3000 -e PASSCODE=... -v qual-data:/data qual-coding
 ```
 
+## Hosting behind nginx at a sub-path (e.g. `/qual-coding/`)
+
+The frontend uses relative URLs, so the app works under any prefix as long as nginx strips the prefix before forwarding:
+
+```nginx
+location = /qual-coding { return 301 /qual-coding/; }
+
+location /qual-coding/ {
+    proxy_pass http://127.0.0.1:3000/;   # the trailing slash strips /qual-coding/
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 50m;            # allow large .docx uploads
+    proxy_read_timeout 120s;             # big analyses can take a few seconds
+}
+```
+
+The trailing `/` on `proxy_pass` matters. Without it, nginx forwards `/qual-coding/...` unchanged and the app answers "Cannot GET /qual-coding". Serving it at the root of a domain works too (`location / { proxy_pass http://127.0.0.1:3000; }`).
+
 ## How the analysis works
 
 - **Categories**: you can compare codebook codes, top-level themes (with sub-codes rolled up into their parent), or identical tag names (case-insensitive). Tag names are useful before a codebook exists.
