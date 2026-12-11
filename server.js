@@ -286,6 +286,10 @@ api('patch', '/codes/:id', req => {
     f.name, f.color, f.definition, f.inclusion, f.exclusion, f.parent_id, cur.id);
   return one('SELECT * FROM codes WHERE id = ?', cur.id);
 });
+api('delete', '/codes', () => tx(() => {
+  run('UPDATE tags SET code_id = NULL');
+  return { ok: true, deleted: run('DELETE FROM codes').changes };
+}));
 api('delete', '/codes/:id', req => {
   run('DELETE FROM codes WHERE id = ?', +req.params.id);
   return { ok: true };

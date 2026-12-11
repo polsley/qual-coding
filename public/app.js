@@ -547,12 +547,22 @@ async function codebookView() {
     toast('Grouped', true);
   }
 
+  async function clearCodebook() {
+    if (!confirm(`Delete all ${plural(codes.length, 'code')} in the codebook? Every tag becomes unassigned. Tags and highlights are kept, but code names, definitions and nesting are lost. This cannot be undone.`)) return;
+    await DEL('/codes');
+    st.focus = null;
+    st.selected.clear();
+    await load();
+    toast('Codebook cleared', true);
+  }
+
   function codesCol() {
     const children = pid => codes.filter(c => (c.parent_id ?? null) === pid);
     const node = c => h('div', { class: 'code-node' }, codeCard(c), h('div', { class: 'code-children' }, children(c.id).map(node)));
     const totalUses = codes.reduce((n, c) => n + c.uses, 0);
     return h('section', { class: 'col' },
       h('div', { class: 'col-head' }, h('h3', {}, `Codebook (${codes.length})`),
+        codes.length > 0 && h('button', { class: 'small danger', onclick: clearCodebook, title: 'Delete every code; tags and highlights are kept' }, 'Clear codebook'),
         h('button', { class: 'primary small', onclick: () => codeDialog(null, []) }, '+ New code')),
       dropTarget(h('div', { class: 'dropzone' }, 'Drop tags here to create a new code · drop a code here to un-nest it'), async d => {
         if (d.tags) codeDialog(null, d.tags);
