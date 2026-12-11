@@ -20,6 +20,7 @@ a:hover { text-decoration: underline; }
 .empty { padding: 28px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); background: var(--panel); }
 .clickable { cursor: pointer; }
 
+[hidden] { display: none !important; }
 button, .button, select, input, textarea { font: inherit; }
 button, .button {
   border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 6px 12px;
@@ -186,6 +187,13 @@ dialog.modal::backdrop { background: rgba(20, 24, 32, .45); }
 dialog .form { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
 .danger-zone { border-top: 1px solid var(--line); padding-top: 10px; }
 .danger-zone select { width: auto; }
+dialog.modal.wide { width: min(860px, 94vw); max-height: 90vh; }
+dialog .row select { width: auto; }
+.suggestion { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.suggestion.off { opacity: .55; }
+.suggestion .stack { display: flex; flex-direction: column; gap: 4px; }
+details.ai { border: 1px dashed var(--line); border-radius: 6px; padding: 6px 10px; }
+details.ai summary { cursor: pointer; }
 
 #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--danger); color: #fff; padding: 10px 16px; border-radius: 6px; z-index: 100; box-shadow: 0 6px 20px rgba(0,0,0,.2); }
 #toast.ok { background: #2e8b57; }

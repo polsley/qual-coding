@@ -30,6 +30,9 @@ Environment variables:
 | `PORT` | `3000` | HTTP port |
 | `DATA_DIR` | `./data` | Where `qual.db` (all data) is stored |
 | `SECURE_COOKIE` | *(off)* | Set to `1` when served over HTTPS |
+| `OLLAMA_HOSTS` | *(none)* | Comma-separated Ollama servers for optional LLM help, each written as `Name=URL#MAC`. The name and `#MAC` are optional: the name defaults to host:port, and a MAC address adds a "Wake server" button (wake-on-LAN). Example: `Big GPU=http://192.168.1.7:11434#aa:bb:cc:dd:ee:ff,Always on=http://192.168.1.4:11434` |
+| `OLLAMA_NUM_CTX` | `16384` | Context window requested from Ollama |
+| `OLLAMA_WOL_BROADCAST` | `255.255.255.255` | Broadcast address for wake-on-LAN packets |
 
 Or with Docker:
 
@@ -37,6 +40,17 @@ Or with Docker:
 docker build -t qual-coding .
 docker run -d -p 3000:3000 -e PASSCODE=... -v qual-data:/data qual-coding
 ```
+
+## Local LLM assistance (optional)
+
+If `OLLAMA_HOSTS` is set, the Review & Codebook page gets two extra tools. Both run on your own Ollama servers: the app server makes the requests, and browsers never contact Ollama directly. No project data goes to any other service.
+
+- **Suggest codes (LLM)**: the model reads each unassigned tag name, or only the tags you selected, together with up to 3 excerpts per tag. It then proposes codes that group similar tags, with draft definitions and inclusion/exclusion criteria. Large tag sets are sent in batches, and codes from earlier batches are passed along so names stay consistent. You review every suggestion: rename codes, remove tags, add ungrouped tags, untick groups, then apply. Suggestions are kept until you apply or discard them, as long as the page stays open.
+- **Draft with local LLM** (in the code editor): drafts or improves a code's definition and criteria from its tags, up to 15 excerpts, and the names of the other codes.
+
+In both tools you first choose a server by name. The app then asks that server which models it has installed, and you pick one. The last server you used, and the last model on each server, are remembered in your browser.
+
+Jobs run in the background on the server and the page polls for progress, so slow models never hit proxy timeouts. Wake-on-LAN sends a broadcast packet from the app server, so it only works if that machine is on the same LAN (under Docker, use `--network host`).
 
 ## Hosting behind nginx at a sub-path (e.g. `/qual-coding/`)
 
@@ -69,4 +83,4 @@ The trailing `/` on `proxy_pass` matters. Without it, nginx forwards `/qual-codi
 - **Logins**: people enter their name plus the shared passcode. There are no per-user passwords, so anyone with the passcode can sign in under any name. That's fine for a trusted research team, but don't treat it as strong security. If you host on the internet, put it behind HTTPS (for example Caddy or nginx) and set `SECURE_COOKIE=1`.
 - **Backups**: all data lives in one SQLite file, `DATA_DIR/qual.db`. Copy it (along with the `-wal` file if present) to back up.
 - **Documents** are stored as plain text, so formatting from .docx is dropped. This keeps highlight positions stable. Convert PDFs to .docx or .txt first.
-- You can only edit or delete your own highlights and tags. Anyone can edit the shared codebook.
+- You can only edit or delete your own highlights and tags. The exception: anyone can delete another coder's tag once it has no highlights left ("Delete unused"). Deleting your own tag also deletes the highlights made with it. Anyone can edit the shared codebook, and "Clear codebook" removes every code while keeping all tags and highlights.

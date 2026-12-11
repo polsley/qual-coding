@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import mammoth from 'mammoth';
+import { batchItems, chatJSON, DEFINE_SCHEMA, DEFINE_SYSTEM, definePrompt, GROUP_SCHEMA, GROUP_SYSTEM, groupingPrompt, hostStatus, mergeGroups, parseHosts, wake } from './llm.js';
 import { buildDataset, computeCooccurrence, computeIRR, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -235,11 +236,16 @@ api('patch', '/tags/:id', req => {
   if (code_id !== undefined) run('UPDATE tags SET code_id = ? WHERE id = ?', code_id || null, tag.id);
   return { ok: true };
 });
+const DELETE_TAG = `DELETE FROM tags WHERE id = ? AND (user_id = ? OR NOT EXISTS (SELECT 1 FROM annotations a WHERE a.tag_id = tags.id))`;
 api('delete', '/tags/:id', req => {
-  const r = run('DELETE FROM tags WHERE id = ? AND user_id = ?', +req.params.id, req.user.id);
-  if (!r.changes) fail(403, 'You can only delete your own tags');
+  if (!run(DELETE_TAG, +req.params.id, req.user.id).changes) fail(403, 'You can only delete your own tags, or other coders’ tags that have no highlights');
   return { ok: true };
 });
+api('post', '/tags/delete', req => tx(() => {
+  const ids = (req.body.tag_ids || []).map(Number);
+  const deleted = ids.reduce((n, id) => n + run(DELETE_TAG, id, req.user.id).changes, 0);
+  return { deleted, skipped: ids.length - deleted };
+}));
 api('post', '/tags/assign', req => {
   const ids = (req.body.tag_ids || []).map(Number);
   const code = req.body.code_id ? +req.body.code_id : null;
@@ -304,6 +310,98 @@ api('post', '/codes/:id/merge', req => {
     run('DELETE FROM codes WHERE id = ?', from);
   });
   return { ok: true };
+});
+
+// ---------- local LLM assistance (Ollama on the team's own servers) ----------
+const LLM_HOSTS = parseHosts(process.env.OLLAMA_HOSTS);
+const NUM_CTX = Number(process.env.OLLAMA_NUM_CTX) || 16384;
+const llmHost = id => LLM_HOSTS[+id] || fail(400, 'Unknown LLM server');
+const llmModel = m => str(m, 200) || fail(400, 'Pick a model');
+api('get', '/llm/hosts', () => ({ hosts: LLM_HOSTS.map(h => ({ id: h.id, name: h.name, url: h.url, wake: !!h.mac })) }));
+api('get', '/llm/hosts/:id/models', req => hostStatus(llmHost(req.params.id)));
+api('post', '/llm/wake', async req => {
+  const h = llmHost(req.body.host);
+  if (!h.mac) fail(400, 'No wake-on-LAN address configured for this server');
+  await wake(h.mac, process.env.OLLAMA_WOL_BROADCAST);
+  return { ok: true };
+});
+
+const jobs = new Map();
+function startJob(fn) {
+  for (const [id, j] of jobs) if (Date.now() - j.started > 6 * 3600e3) jobs.delete(id);
+  const job = { id: crypto.randomUUID(), status: 'running', progress: { step: 1, steps: 1, chars: 0 }, started: Date.now(), ctrl: new AbortController() };
+  jobs.set(job.id, job);
+  fn(job).then(r => { job.result = r; job.status = 'done'; },
+    e => { job.status = job.ctrl.signal.aborted ? 'cancelled' : 'error'; job.error = e.message; });
+  return { id: job.id };
+}
+api('get', '/llm/jobs/:id', req => {
+  const { id, status, progress, result, error } = jobs.get(req.params.id) || fail(404, 'This suggestion job is gone (the server may have restarted)');
+  return { id, status, progress, result, error };
+});
+api('delete', '/llm/jobs/:id', req => { jobs.get(req.params.id)?.ctrl.abort(); return { ok: true }; });
+const llmCall = (job, host, model, args) => chatJSON({
+  url: host.url, model, numCtx: NUM_CTX, signal: job.ctrl.signal, onChunk: n => { job.progress.chars = n; }, ...args,
+});
+
+// Prefer excerpts from different documents so samples show the range of a tag's use.
+function pickSamples(anns, n) {
+  const docs = new Set(), first = [], rest = [];
+  for (const a of anns) (docs.has(a.doc_id) ? rest : (docs.add(a.doc_id), first)).push(a.quote);
+  return [...first, ...rest].slice(0, n);
+}
+const annsForTags = ids => ids.length
+  ? all(`SELECT tag_id, doc_id, quote FROM annotations WHERE tag_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids) : [];
+
+api('post', '/llm/suggest-groups', req => {
+  const host = llmHost(req.body.host), model = llmModel(req.body.model);
+  const ids = (req.body.tag_ids || []).map(Number);
+  const rows = ids.length ? all(`SELECT id, name, user_id FROM tags WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids)
+    : all('SELECT id, name, user_id FROM tags WHERE code_id IS NULL');
+  if (!rows.length) fail(400, 'No tags to group');
+  const anns = annsForTags(rows.map(r => r.id));
+  const byName = new Map();
+  for (const t of rows) {
+    const it = byName.get(t.name.toLowerCase()) || { name: t.name, tag_ids: [], users: new Set() };
+    it.tag_ids.push(t.id);
+    it.users.add(t.user_id);
+    byName.set(t.name.toLowerCase(), it);
+  }
+  const items = [...byName.values()].map(it => {
+    const own = anns.filter(a => it.tag_ids.includes(a.tag_id));
+    return { name: it.name, tag_ids: it.tag_ids, coders: it.users.size, uses: own.length, samples: pickSamples(own, 3) };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  const existing = all('SELECT id, name, definition FROM codes ORDER BY name COLLATE NOCASE');
+  return startJob(async job => {
+    const batches = batchItems(items), groups = [], used = new Set();
+    job.progress.steps = batches.length;
+    for (const [i, batch] of batches.entries()) {
+      job.progress.step = i + 1;
+      const known = [...existing, ...groups.filter(g => !g.existing_id).map(g => ({ name: g.code, definition: g.definition }))];
+      mergeGroups(groups, batch, await llmCall(job, host, model, { system: GROUP_SYSTEM, prompt: groupingPrompt(batch, known), schema: GROUP_SCHEMA }), existing, used);
+    }
+    const view = ({ name, tag_ids, coders, uses }) => ({ name, tag_ids, coders, uses });
+    return {
+      model, host: host.name,
+      groups: groups.map(g => ({ ...g, items: g.items.map(view) })),
+      ungrouped: items.filter(it => !used.has(it)).map(view),
+    };
+  });
+});
+
+api('post', '/llm/draft-definition', req => {
+  const host = llmHost(req.body.host), model = llmModel(req.body.model);
+  const code = req.body.code_id ? one('SELECT * FROM codes WHERE id = ?', +req.body.code_id) || fail(404, 'Code not found') : null;
+  const tagIds = code ? all('SELECT id FROM tags WHERE code_id = ?', code.id).map(r => r.id) : (req.body.tag_ids || []).map(Number);
+  const name = str(req.body.name, 100) || code?.name || fail(400, 'Give the code a name first');
+  const tagNames = [...new Set(tagIds.map(id => one('SELECT name FROM tags WHERE id = ?', id)?.name).filter(Boolean))];
+  const excerpts = pickSamples(annsForTags(tagIds), 15);
+  if (!excerpts.length) fail(400, 'This code has no excerpts to learn from yet');
+  const otherCodes = all('SELECT name, definition FROM codes WHERE id IS NOT ? ORDER BY name COLLATE NOCASE LIMIT 80', code?.id ?? null);
+  const current = req.body.current && Object.fromEntries(['definition', 'inclusion', 'exclusion'].map(k => [k, str(req.body.current[k])]));
+  return startJob(job => llmCall(job, host, model, {
+    system: DEFINE_SYSTEM, schema: DEFINE_SCHEMA, prompt: definePrompt({ name, tagNames, excerpts, otherCodes, current }),
+  }));
 });
 
 // ---------- exports ----------

@@ -5,6 +5,7 @@ let me = null;
 let cleanup = null;
 let codebookState = null;
 let analysisState = null;
+let llmHosts = null;
 
 // ---------- helpers ----------
 function h(tag, props, ...kids) {
@@ -414,6 +415,88 @@ async function docView(id, params) {
   if (focusRange) setTimeout(() => textEl.querySelector('.focus-range')?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 50);
 }
 
+// ---------- local LLM helpers ----------
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Server + model chooser. Pick a server first, then its models are fetched live.
+// Remembers the last server and the last model used on each server; offers wake-on-LAN for sleeping servers.
+function llmPicker() {
+  const saved = JSON.parse(localStorage.qcLlm || '{}');
+  const lastModel = saved.models || {};
+  const hosts = llmHosts.hosts;
+  const cur = () => hosts.find(x => String(x.id) === hostSel.value);
+  const save = () => {
+    const host = cur();
+    if (host && modelSel.value) lastModel[host.name] = modelSel.value;
+    localStorage.qcLlm = JSON.stringify({ host: host?.name, models: lastModel });
+  };
+  const info = h('span', { class: 'muted small' });
+  const hostSel = h('select', { class: 'small', onchange: () => { save(); query(); } },
+    h('option', { value: '' }, 'Choose a server…'),
+    hosts.map(x => h('option', { value: String(x.id), title: x.url }, x.name)));
+  const modelSel = h('select', { class: 'small', hidden: true, onchange: save });
+  const retryBtn = h('button', { type: 'button', class: 'small', hidden: true, onclick: () => query() }, 'Retry');
+  const wakeBtn = h('button', { type: 'button', class: 'small', hidden: true, onclick: async () => {
+    const host = cur();
+    await POST('/llm/wake', { host: host.id });
+    for (let i = 0; i < 36 && el.isConnected && cur() === host; i++) {
+      wakeBtn.hidden = retryBtn.hidden = true;
+      info.textContent = `Wake signal sent. Waiting for ${host.name} to come up… (${i * 5}s)`;
+      await sleep(5000);
+      if (cur() !== host || await query()) return;
+    }
+  } }, 'Wake server');
+  let seq = 0;
+  // Returns true once the selected server has answered with its model list.
+  async function query() {
+    const host = cur(), n = ++seq;
+    modelSel.hidden = wakeBtn.hidden = retryBtn.hidden = true;
+    if (!host) { info.textContent = ''; return false; }
+    info.textContent = `Asking ${host.name} for its models…`;
+    const s = await GET(`/llm/hosts/${host.id}/models`);
+    if (n !== seq) return false;
+    if (!s.up || !s.models.length) {
+      info.textContent = s.up ? `${host.name} has no models installed.` : `${host.name} is not responding.`;
+      wakeBtn.hidden = s.up || !host.wake;
+      retryBtn.hidden = false;
+      return false;
+    }
+    setKids(modelSel, h('option', { value: '' }, 'Choose a model…'),
+      s.models.map(m => h('option', { value: m.name }, m.params ? `${m.name} (${m.params})` : m.name)));
+    if (s.models.some(m => m.name === lastModel[host.name])) modelSel.value = lastModel[host.name];
+    modelSel.hidden = false;
+    info.textContent = '';
+    return true;
+  }
+  const el = h('div', { class: 'row' }, hostSel, modelSel, retryBtn, wakeBtn, info);
+  const start = hosts.find(x => x.name === saved.host) || (hosts.length === 1 && hosts[0]);
+  if (start) { hostSel.value = String(start.id); query(); }
+  return {
+    el,
+    get() {
+      if (!cur()) throw new Error('Choose a server first.');
+      if (modelSel.hidden || !modelSel.value) throw new Error('Choose a model.');
+      save();
+      return { host: cur().id, model: modelSel.value };
+    },
+  };
+}
+
+// Polls a background LLM job until it finishes. Aborting the signal cancels it on the server.
+async function runJob(id, onProgress, signal) {
+  for (;;) {
+    await sleep(1500);
+    if (signal?.aborted) {
+      DEL(`/llm/jobs/${id}`).catch(() => {});
+      throw Object.assign(new Error('Cancelled'), { silent: true });
+    }
+    const j = await GET(`/llm/jobs/${id}`);
+    if (j.status === 'done') return j.result;
+    if (j.status !== 'running') throw new Error(j.error || `Job ${j.status}`);
+    onProgress?.(j.progress);
+  }
+}
+
 // ---------- review & codebook ----------
 async function codebookView() {
   const st = codebookState ||= { q: '', coder: '', unassigned: false, selected: new Set(), focus: null };
@@ -434,7 +517,7 @@ async function codebookView() {
     cols));
 
   async function load() {
-    [tags, codes, users] = await Promise.all([GET('/tags'), GET('/codes'), GET('/users')]);
+    [tags, codes, users, llmHosts] = await Promise.all([GET('/tags'), GET('/codes'), GET('/users'), llmHosts || GET('/llm/hosts')]);
     const ids = new Set(tags.map(t => t.id));
     st.selected.forEach(i => ids.has(i) || st.selected.delete(i));
     const f = st.focus;
@@ -513,10 +596,15 @@ async function codebookView() {
 
     const sel = [...st.selected];
     const unassigned = tags.filter(t => !t.code_id);
+    const unused = tags.filter(t => !t.uses);
 
     return h('section', { class: 'col' },
       h('div', { class: 'col-head' }, h('h3', {}, `All tags (${tags.length})`),
-        unassigned.length > 0 && h('button', { class: 'small', onclick: autoGroup, title: 'Create one code per tag name and merge identical names across coders' }, 'Auto-group identical names')),
+        h('div', { class: 'row' },
+          unused.length > 0 && h('button', { class: 'small danger', onclick: () => deleteTags(unused.map(t => t.id)), title: 'Delete tags that are not used by any highlight' }, `Delete unused (${unused.length})`),
+          unassigned.length > 0 && h('button', { class: 'small', onclick: autoGroup, title: 'Create one code per tag name and merge identical names across coders' }, 'Auto-group identical names'),
+          llmHosts.hosts.length > 0 && (unassigned.length > 0 || st.suggestions) && h('button', { class: 'small', onclick: suggestDialog, title: 'Ask a local LLM to propose codes from tag names and excerpts' },
+            st.suggestions ? 'Review LLM suggestions' : 'Suggest codes (LLM)'))),
       h('div', { class: 'filters' },
         h('input', { type: 'search', placeholder: 'Search tags', value: st.q, oninput: e => { st.q = e.target.value; fill(); } }),
         h('select', { value: st.coder, onchange: e => { st.coder = e.target.value; fill(); } },
@@ -528,8 +616,133 @@ async function codebookView() {
         h('button', { class: 'primary small', onclick: () => codeDialog(null, sel) }, 'New code from selected'),
         codes.length > 0 && codeSelect(sel),
         h('button', { class: 'small', onclick: () => assign(sel, null) }, 'Unassign'),
+        h('button', { class: 'small danger', onclick: () => deleteTags(sel) }, 'Delete'),
         h('button', { class: 'link small', onclick: () => { st.selected.clear(); selChanged(); } }, 'Clear')),
       listEl);
+  }
+
+  async function deleteTags(ids) {
+    const chosen = tags.filter(t => ids.includes(t.id));
+    const ok = chosen.filter(t => t.user_id === me.id || !t.uses);
+    const kept = chosen.length - ok.length;
+    const lost = ok.reduce((n, t) => n + t.uses, 0);
+    if (!ok.length) return toast('You can only delete your own tags, or other coders’ tags that have no highlights');
+    if (!confirm([
+      `Delete ${plural(ok.length, 'tag')}?`,
+      lost > 0 && `This also deletes ${plural(lost, 'highlight')} you made with them.`,
+      kept > 0 && `${plural(kept, 'tag')} from other coders still have highlights and will be kept.`,
+      'This cannot be undone.',
+    ].filter(Boolean).join('\n\n'))) return;
+    const r = await POST('/tags/delete', { tag_ids: ok.map(t => t.id) });
+    ids.forEach(i => st.selected.delete(i));
+    await load();
+    toast(`Deleted ${plural(r.deleted, 'tag')}`, true);
+  }
+
+  function suggestDialog() {
+    const sel = [...st.selected];
+    const picker = llmPicker();
+    const names = new Set(tags.filter(t => !t.code_id).map(t => t.name.toLowerCase())).size;
+    const scope = h('select', {},
+      sel.length > 0 && h('option', { value: 'sel' }, `The ${plural(sel.length, 'selected tag')}`),
+      h('option', { value: 'all' }, `All unassigned tags (${plural(names, 'distinct name')})`));
+    const btn = (label, onclick, cls = '') => h('button', { type: 'button', class: cls, onclick }, label);
+    const body = h('div', { class: 'form' }), foot = h('div', { class: 'row' });
+    let ctrl;
+    const dlg = modal('Suggest codes with a local LLM', body, foot);
+    dlg.classList.add('wide');
+    dlg.addEventListener('close', () => ctrl?.abort());
+    const close = () => dlg.close();
+    const itemLabel = it => `${it.name} · ${it.coders > 1 ? `${it.coders} coders · ` : ''}${plural(it.uses, 'highlight')}`;
+
+    function setup() {
+      setKids(body,
+        h('p', { class: 'muted small' }, 'The model reads each tag name plus up to 3 of its excerpts, then proposes codes with draft definitions. Large sets are sent in batches. Nothing changes until you review and apply. Data is sent only to the server you pick here.'),
+        h('label', {}, 'Ollama server and model', picker.el),
+        h('label', {}, 'Tags to group', scope));
+      setKids(foot, btn('Cancel', close), btn('Suggest', run, 'primary'));
+    }
+
+    async function run() {
+      let choice;
+      try { choice = picker.get(); } catch (e) { return toast(e.message); }
+      const status = h('p', {}, 'Starting…');
+      const mine = ctrl = new AbortController();
+      setKids(body, status, h('p', { class: 'muted small' }, 'Larger models can take a few minutes per batch, and the first request may also have to load the model into memory.'));
+      setKids(foot, btn('Stop', () => { ctrl.abort(); setup(); }));
+      try {
+        const { id } = await POST('/llm/suggest-groups', { ...choice, tag_ids: scope.value === 'sel' ? sel : [] });
+        const res = await runJob(id, p => { status.textContent = `Batch ${p.step} of ${p.steps} · ${p.chars.toLocaleString()} characters generated`; }, mine.signal);
+        st.suggestions = { ...res, groups: res.groups.map(g => ({ ...g, accept: true })) };
+        render();
+        review();
+      } catch (e) {
+        if (!mine.signal.aborted) { toast(e.message); setup(); }
+      }
+    }
+
+    function review() {
+      const s = st.suggestions, top = dlg.scrollTop;
+      const isExisting = g => codes.some(c => c.name.toLowerCase() === g.code.trim().toLowerCase());
+      const accepted = s.groups.filter(g => g.accept && g.items.length && g.code.trim());
+      const move = (it, from, to) => {
+        from.splice(from.indexOf(it), 1);
+        to.push(it);
+        review();
+      };
+      const field = (g, k, label) => h('label', { class: 'small' }, label,
+        h('textarea', { rows: 2, value: g[k], oninput: e => { g[k] = e.target.value; } }));
+      const card = g => h('div', { class: 'suggestion' + (g.accept ? '' : ' off') },
+        h('div', { class: 'row' },
+          h('input', { type: 'checkbox', checked: g.accept, onchange: e => { g.accept = e.target.checked; review(); } }),
+          h('input', { class: 'grow', value: g.code, 'aria-label': 'Code name', oninput: e => { g.code = e.target.value; }, onchange: review }),
+          isExisting(g) && h('span', { class: 'badge' }, 'adds to existing code')),
+        h('div', { class: 'chips' }, g.items.map(it => chip('#9fb3c8', itemLabel(it),
+          h('button', { type: 'button', class: 'x', title: 'Not part of this code', onclick: () => move(it, g.items, s.ungrouped) }, '×')))),
+        g.rationale && h('p', { class: 'muted small' }, g.rationale),
+        !isExisting(g) && h('details', {}, h('summary', { class: 'small' }, 'Draft definition'),
+          h('div', { class: 'form' }, field(g, 'definition', 'Definition'), field(g, 'inclusion', 'Inclusion criteria'), field(g, 'exclusion', 'Exclusion criteria'))));
+      const addTo = it => h('select', { class: 'small', onchange: e => {
+        const v = e.target.value;
+        if (v === 'new') {
+          s.groups.push({ code: it.name, items: [], accept: true, definition: '', inclusion: '', exclusion: '', rationale: '' });
+          move(it, s.ungrouped, s.groups.at(-1).items);
+        } else if (v) move(it, s.ungrouped, s.groups[+v].items);
+      } }, h('option', { value: '' }, 'Add to…'), h('option', { value: 'new' }, '(new code)'),
+      s.groups.map((g, i) => h('option', { value: String(i) }, g.code)));
+      setKids(body,
+        h('p', { class: 'muted small' }, `${s.model} on ${s.host} proposed ${plural(s.groups.length, 'code')}. Rename codes, remove tags with ×, and untick anything you don’t want. Definitions are drafts, so revise them later on the code cards.`),
+        h('div', { class: 'row' },
+          btn('Select all', () => { s.groups.forEach(g => { g.accept = true; }); review(); }, 'link small'),
+          btn('Select none', () => { s.groups.forEach(g => { g.accept = false; }); review(); }, 'link small')),
+        s.groups.map(card),
+        s.ungrouped.length > 0 && h('div', { class: 'suggestion' },
+          h('strong', {}, `Not grouped (${s.ungrouped.length})`),
+          h('div', { class: 'stack' }, s.ungrouped.map(it => h('div', { class: 'row' }, h('span', { class: 'grow small' }, itemLabel(it)), addTo(it))))));
+      setKids(foot,
+        btn('Discard', () => { st.suggestions = null; close(); render(); }, 'danger'),
+        btn('Keep for later', close),
+        h('button', { type: 'button', class: 'primary', disabled: !accepted.length, onclick: apply }, `Apply ${plural(accepted.length, 'code')}`));
+      dlg.scrollTop = top;
+    }
+
+    async function apply() {
+      const todo = st.suggestions.groups.filter(g => g.accept && g.items.length && g.code.trim());
+      const live = new Set(tags.map(t => t.id));
+      for (const g of todo) {
+        const tag_ids = g.items.flatMap(it => it.tag_ids).filter(i => live.has(i));
+        const existing = codes.find(c => c.name.toLowerCase() === g.code.trim().toLowerCase());
+        if (existing) await POST('/tags/assign', { tag_ids, code_id: existing.id });
+        else codes.push(await POST('/codes', { name: g.code.trim(), definition: g.definition, inclusion: g.inclusion, exclusion: g.exclusion, tag_ids }));
+      }
+      st.suggestions = null;
+      st.selected.clear();
+      close();
+      await load();
+      toast(`Applied ${plural(todo.length, 'code')}`, true);
+    }
+
+    st.suggestions ? review() : setup();
   }
 
   async function autoGroup() {
@@ -610,6 +823,33 @@ async function codebookView() {
       inclusion: h('textarea', { rows: 2, value: c?.inclusion ?? '', placeholder: 'When to apply it' }),
       exclusion: h('textarea', { rows: 2, value: c?.exclusion ?? '', placeholder: 'When NOT to apply it' }),
     };
+    const aiCtrl = new AbortController();
+    const aiBox = h('div', { class: 'form' });
+    const aiDetails = llmHosts.hosts.length > 0 && (c ? c.uses > 0 : tagIds.length > 0) && h('details', { class: 'ai', ontoggle: e => {
+      if (!e.target.open || aiBox.childNodes.length) return;
+      const picker = llmPicker();
+      const status = h('span', { class: 'muted small' });
+      const go = h('button', { type: 'button', onclick: async () => {
+        let choice;
+        try { choice = picker.get(); } catch (x) { return toast(x.message); }
+        go.disabled = true;
+        status.textContent = 'Drafting…';
+        try {
+          const current = { definition: f.definition.value, inclusion: f.inclusion.value, exclusion: f.exclusion.value };
+          const { id } = await POST('/llm/draft-definition', { ...choice, code_id: c?.id, tag_ids: tagIds, name: f.name.value, current });
+          const r = await runJob(id, p => { status.textContent = `Drafting… ${p.chars.toLocaleString()} characters`; }, aiCtrl.signal);
+          ['definition', 'inclusion', 'exclusion'].forEach(k => { if (r[k]) f[k].value = r[k]; });
+          status.textContent = 'Draft filled in above. Review it before saving.';
+        } catch (x) {
+          if (aiCtrl.signal.aborted) return;
+          status.textContent = '';
+          toast(x.message);
+        } finally { go.disabled = false; }
+      } }, 'Draft definition & criteria');
+      setKids(aiBox,
+        h('p', { class: 'muted small' }, 'Sends the code name, its tag names, up to 15 excerpts and the other code names to your own Ollama server. Anything already in the fields is used as a starting point.'),
+        picker.el, h('div', { class: 'row' }, go, status));
+    } }, h('summary', {}, 'Draft with local LLM'), aiBox);
     const mergeSel = c && h('select', {}, h('option', { value: '' }, 'Merge into…'), codes.filter(x => x.id !== c.id && !descendants.has(x.id)).map(x => h('option', { value: x.id }, x.name)));
     const dlg = modal(c ? 'Edit code' : `New code${tagIds.length ? ` from ${plural(tagIds.length, 'tag')}` : ''}`,
       h('div', { class: 'form' },
@@ -618,6 +858,7 @@ async function codebookView() {
         h('label', {}, 'Definition', f.definition),
         h('label', {}, 'Inclusion criteria', f.inclusion),
         h('label', {}, 'Exclusion criteria', f.exclusion),
+        aiDetails,
         tagIds.length > 0 && h('div', { class: 'chips' }, tags.filter(t => tagIds.includes(t.id)).map(t => chip(t.color, `${t.name} · ${t.coder}`))),
         c && h('div', { class: 'row danger-zone' },
           mergeSel,
@@ -637,6 +878,7 @@ async function codebookView() {
             load();
           } }, 'Delete code'))),
       [h('button', { type: 'button', onclick: e => e.target.closest('dialog').close() }, 'Cancel'), h('button', { class: 'primary', value: 'save' }, c ? 'Save' : 'Create code')]);
+    dlg.addEventListener('close', () => aiCtrl.abort());
     dlg.querySelector('form').addEventListener('submit', async e => {
       e.preventDefault();
       const body = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value]));
