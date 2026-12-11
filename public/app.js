@@ -499,7 +499,7 @@ async function runJob(id, onProgress, signal) {
 
 // ---------- review & codebook ----------
 async function codebookView() {
-  const st = codebookState ||= { q: '', coder: '', unassigned: false, selected: new Set(), focus: null };
+  const st = codebookState ||= { q: '', coder: '', unassigned: false, sort: 'name', selected: new Set(), focus: null };
   let tags = [], codes = [], users = [];
   const ac = new AbortController();
   cleanup = () => { ac.abort(); st.llmSimilar?.ctrl.abort(); };
@@ -566,7 +566,10 @@ async function codebookView() {
       const filtered = tags.filter(t => (!q || t.name.toLowerCase().includes(q)) && (!st.coder || t.user_id === +st.coder) && (!st.unassigned || !t.code_id));
       const groups = new Map();
       filtered.forEach(t => { const k = t.name.toLowerCase(); groups.set(k, [...(groups.get(k) || []), t]); });
-      setKids(listEl, (groups.size ? [...groups.values()].map(group => {
+      const uses = g => g.reduce((n, t) => n + t.uses, 0);
+      const sorted = [...groups.values()];
+      if (st.sort !== 'name') sorted.sort((a, b) => (st.sort === 'most' ? uses(b) - uses(a) : uses(a) - uses(b)) || a[0].name.localeCompare(b[0].name));
+      setKids(listEl, (sorted.length ? sorted.map(group => {
         const ids = group.map(t => t.id);
         const allSel = ids.every(i => st.selected.has(i));
         return h('div', { class: 'tag-group', draggable: true, ondragstart: dragTags(ids) },
@@ -576,7 +579,7 @@ async function codebookView() {
               selChanged();
             } }),
             h('strong', {}, group[0].name),
-            group.length > 1 && h('span', { class: 'muted small' }, ` · ${group.length} coders`)),
+            h('span', { class: 'muted small' }, `${group.length > 1 ? ` · ${group.length} coders` : ''} · ${plural(uses(group), 'excerpt')}`)),
           group.map(t => h('div', {
             class: 'tag-line' + (st.focus?.type === 'tag' && st.focus.id === t.id ? ' focused' : ''),
             draggable: true, ondragstart: dragTags([t.id]),
@@ -602,23 +605,57 @@ async function codebookView() {
       h('div', { class: 'col-head' }, h('h3', {}, `All tags (${tags.length})`),
         h('div', { class: 'row' },
           unused.length > 0 && h('button', { class: 'small danger', onclick: () => deleteTags(unused.map(t => t.id)), title: 'Delete tags that are not used by any highlight' }, `Delete unused (${unused.length})`),
-          unassigned.length > 0 && h('button', { class: 'small', onclick: autoGroup, title: 'Create one code per tag name and merge identical names across coders' }, 'Auto-group identical names'),
           llmHosts.hosts.length > 0 && (unassigned.length > 0 || st.suggestions) && h('button', { class: 'small', onclick: suggestDialog, title: 'Ask a local LLM to propose codes from tag names and excerpts' },
             st.suggestions ? 'Review LLM suggestions' : 'Suggest codes (LLM)'))),
       h('div', { class: 'filters' },
         h('input', { type: 'search', placeholder: 'Search tags', value: st.q, oninput: e => { st.q = e.target.value; fill(); } }),
         h('select', { value: st.coder, onchange: e => { st.coder = e.target.value; fill(); } },
           h('option', { value: '' }, 'All coders'), users.map(u => h('option', { value: String(u.id) }, u.name))),
+        h('select', { value: st.sort, 'aria-label': 'Sort tags', onchange: e => { st.sort = e.target.value; fill(); } },
+          h('option', { value: 'name' }, 'Sort: name (A–Z)'), h('option', { value: 'most' }, 'Sort: most excerpts'), h('option', { value: 'fewest' }, 'Sort: fewest excerpts')),
         h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: st.unassigned, onchange: e => { st.unassigned = e.target.checked; fill(); } }), 'Unassigned only')),
       sel.length > 0 && h('div', { class: 'selbar' },
         h('strong', {}, `${sel.length} selected`),
         h('button', { class: 'small', onclick: () => setFocus({ type: 'selection' }) }, 'Compare excerpts'),
         h('button', { class: 'primary small', onclick: () => codeDialog(null, sel) }, 'New code from selected'),
+        h('button', { class: 'small', onclick: () => mergeDialog(sel), title: 'Combine the selected tags into one tag name' }, sel.length > 1 ? 'Merge tags' : 'Rename tag'),
         codes.length > 0 && codeSelect(sel),
         h('button', { class: 'small', onclick: () => assign(sel, null) }, 'Unassign'),
         h('button', { class: 'small danger', onclick: () => deleteTags(sel) }, 'Delete'),
         h('button', { class: 'link small', onclick: () => { st.selected.clear(); selChanged(); } }, 'Clear')),
       listEl);
+  }
+
+  function mergeDialog(ids) {
+    const chosen = tags.filter(t => ids.includes(t.id));
+    const focused = st.focus?.type === 'tag' && chosen.find(t => t.id === st.focus.id);
+    const byUses = [...chosen].sort((a, b) => b.uses - a.uses)[0];
+    const name = h('input', { required: true, value: (focused || byUses).name });
+    const coders = [...new Set(chosen.map(t => t.coder))];
+    const dlg = modal(chosen.length > 1 ? `Merge ${plural(chosen.length, 'tag')}` : 'Rename tag',
+      h('div', { class: 'form' },
+        h('label', {}, 'Merged tag name', name),
+        h('datalist', { id: 'merge-names' }, [...new Set(chosen.map(t => t.name))].map(n => h('option', { value: n }))),
+        h('div', { class: 'chips' }, chosen.map(t => chip(t.color, `${t.name} · ${t.coder} (${t.uses})`))),
+        h('p', { class: 'muted small' },
+          `Each coder’s selected tags become one tag with this name, and their highlights move to it. Highlights stay with the coder who made them, so reliability statistics are unaffected. `,
+          coders.length > 1 && `This renames tags belonging to ${coders.join(', ')}. `,
+          'No highlights are deleted.')),
+      [h('button', { type: 'button', onclick: () => dlg.close() }, 'Cancel'), h('button', { class: 'primary' }, chosen.length > 1 ? 'Merge' : 'Rename')]);
+    name.setAttribute('list', 'merge-names');
+    name.select();
+    dlg.querySelector('form').addEventListener('submit', async e => {
+      e.preventDefault();
+      try {
+        const r = await POST('/tags/merge', { tag_ids: ids, name: name.value });
+        dlg.close();
+        ids.forEach(i => st.selected.delete(i));
+        st.focus = r.tag_ids.length === 1 ? { type: 'tag', id: r.tag_ids[0] } : null;
+        if (r.tag_ids.length > 1) { r.tag_ids.forEach(i => st.selected.add(i)); st.focus = { type: 'selection' }; }
+        await load();
+        toast(`Merged into “${name.value.trim()}”`, true);
+      } catch (x) { toast(x.message); }
+    });
   }
 
   async function deleteTags(ids) {
@@ -743,21 +780,6 @@ async function codebookView() {
     }
 
     st.suggestions ? review() : setup();
-  }
-
-  async function autoGroup() {
-    const byName = new Map();
-    tags.filter(t => !t.code_id).forEach(t => { const k = t.name.toLowerCase(); byName.set(k, [...(byName.get(k) || []), t]); });
-    if (!confirm(`Create or reuse ${plural(byName.size, 'code')} for ${plural([...byName.values()].flat().length, 'unassigned tag')}, merging identical names across coders?`)) return;
-    for (const group of byName.values()) {
-      const existing = codes.find(c => c.name.toLowerCase() === group[0].name.toLowerCase());
-      const ids = group.map(t => t.id);
-      if (existing) await POST('/tags/assign', { tag_ids: ids, code_id: existing.id });
-      else codes.push(await POST('/codes', { name: group[0].name, tag_ids: ids }));
-    }
-    st.selected.clear();
-    await load();
-    toast('Grouped', true);
   }
 
   async function clearCodebook() {
@@ -1012,6 +1034,7 @@ async function codebookView() {
       h('p', { class: 'muted small' }, stats(ex)),
       h('div', { class: 'actions-bar' },
         h('button', { class: 'primary small', onclick: () => codeDialog(null, ids) }, 'New code from these'),
+        h('button', { class: 'small', onclick: () => mergeDialog(ids) }, 'Merge tags'),
         codes.length > 0 && codeSelect(ids),
         h('button', { class: 'link small', onclick: () => { st.selected.clear(); selChanged(); } }, 'Clear selection')),
       excerptsByTag(ex, selTags, { label: 'Remove', when: () => true, fn: t => { st.selected.delete(t.id); selChanged(); } }),

@@ -123,7 +123,7 @@ button.chip:hover { background: color-mix(in srgb, var(--c) 50%, #fff); }
 .col-head h3 { margin: 0; }
 .filters { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
 .filters select { width: auto; }
-.filters label.check { grid-column: 1 / -1; }
+.filters label.check { align-self: center; }
 .selbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px; background: #e9f0fd; border-radius: 6px; position: sticky; top: -12px; z-index: 2; }
 .selbar select { width: auto; padding: 3px 6px; font-size: .85em; }
 .tag-groups { display: flex; flex-direction: column; gap: 6px; }

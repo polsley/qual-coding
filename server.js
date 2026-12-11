@@ -246,6 +246,26 @@ api('post', '/tags/delete', req => tx(() => {
   const deleted = ids.reduce((n, id) => n + run(DELETE_TAG, id, req.user.id).changes, 0);
   return { deleted, skipped: ids.length - deleted };
 }));
+// Merges tags per coder: each coder's selected tags become one tag with the new name (their own existing tag
+// of that name is reused). Highlights keep their coder, so IRR still compares coders correctly.
+api('post', '/tags/merge', req => tx(() => {
+  const name = str(req.body.name, 100) || fail(400, 'Give the merged tag a name');
+  const ids = [...new Set((req.body.tag_ids || []).map(Number))];
+  const sel = ids.length ? all(`SELECT * FROM tags WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id`, ...ids) : [];
+  if (!sel.length) fail(400, 'Select tags to merge');
+  const targets = [];
+  for (const uid of new Set(sel.map(t => t.user_id))) {
+    const mine = sel.filter(t => t.user_id === uid);
+    const target = one('SELECT * FROM tags WHERE user_id = ? AND name = ?', uid, name) || mine[0];
+    for (const t of mine.filter(t => t.id !== target.id)) {
+      run('UPDATE annotations SET tag_id = ? WHERE tag_id = ?', target.id, t.id);
+      run('DELETE FROM tags WHERE id = ?', t.id);
+    }
+    run('UPDATE tags SET name = ?, code_id = COALESCE(code_id, ?) WHERE id = ?', name, mine.find(t => t.code_id)?.code_id ?? null, target.id);
+    targets.push(target.id);
+  }
+  return { tag_ids: targets };
+}));
 api('post', '/tags/assign', req => {
   const ids = (req.body.tag_ids || []).map(Number);
   const code = req.body.code_id ? +req.body.code_id : null;
