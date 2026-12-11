@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import mammoth from 'mammoth';
-import { batchItems, chatJSON, DEFINE_SCHEMA, DEFINE_SYSTEM, definePrompt, GROUP_SCHEMA, GROUP_SYSTEM, groupingPrompt, hostStatus, mergeGroups, parseHosts, wake } from './llm.js';
+import { batchItems, chatJSON, collectMatches, SIMILAR_SCHEMA, SIMILAR_SYSTEM, similarPrompt, DEFINE_SCHEMA, DEFINE_SYSTEM, definePrompt, GROUP_SCHEMA, GROUP_SYSTEM, groupingPrompt, hostStatus, mergeGroups, parseHosts, wake } from './llm.js';
 import { buildDataset, computeCooccurrence, computeIRR, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -342,6 +342,9 @@ api('get', '/llm/jobs/:id', req => {
 api('delete', '/llm/jobs/:id', req => { jobs.get(req.params.id)?.ctrl.abort(); return { ok: true }; });
 const llmCall = (job, host, model, args) => chatJSON({
   url: host.url, model, numCtx: NUM_CTX, signal: job.ctrl.signal, onChunk: n => { job.progress.chars = n; }, ...args,
+}).catch(e => {
+  if (e.message === 'fetch failed') throw new Error(`Could not reach ${host.name}. It may be asleep or offline${host.mac ? '; try “Wake server”' : ''}.`);
+  throw e;
 });
 
 // Prefer excerpts from different documents so samples show the range of a tag's use.
@@ -386,6 +389,36 @@ api('post', '/llm/suggest-groups', req => {
       groups: groups.map(g => ({ ...g, items: g.items.map(view) })),
       ungrouped: items.filter(it => !used.has(it)).map(view),
     };
+  });
+});
+
+api('post', '/llm/similar-tags', req => {
+  const host = llmHost(req.body.host), model = llmModel(req.body.model);
+  const target = one('SELECT id, name FROM tags WHERE id = ?', +req.body.tag_id) || fail(404, 'Tag not found');
+  const key = target.name.toLowerCase();
+  const rows = all('SELECT id, name FROM tags');
+  const anns = annsForTags(rows.map(r => r.id));
+  const byName = new Map();
+  for (const t of rows) {
+    const it = byName.get(t.name.toLowerCase()) || { name: t.name, tag_ids: [] };
+    it.tag_ids.push(t.id);
+    byName.set(t.name.toLowerCase(), it);
+  }
+  const samples = (ids, n) => pickSamples(anns.filter(a => ids.includes(a.tag_id)), n);
+  const self = byName.get(key);
+  const items = [...byName.entries()].filter(([k]) => k !== key)
+    .map(([, it]) => ({ ...it, samples: samples(it.tag_ids, 1) })).sort((a, b) => a.name.localeCompare(b.name));
+  if (!items.length) fail(400, 'There are no other tags to compare with');
+  const targetInfo = { name: target.name, samples: samples(self.tag_ids, 8) };
+  return startJob(async job => {
+    const batches = batchItems(items, { maxItems: 150, maxChars: 24000 }), seen = new Set(), matches = [];
+    job.progress.steps = batches.length;
+    for (const [i, batch] of batches.entries()) {
+      job.progress.step = i + 1;
+      matches.push(...collectMatches(batch, await llmCall(job, host, model, { system: SIMILAR_SYSTEM, prompt: similarPrompt(targetInfo, batch), schema: SIMILAR_SCHEMA }), seen));
+    }
+    matches.sort((a, b) => (a.strength === 'same' ? 0 : 1) - (b.strength === 'same' ? 0 : 1));
+    return { model, host: host.name, matches: matches.map(m => ({ name: m.item.name, tag_ids: m.item.tag_ids, strength: m.strength, reason: m.reason })) };
   });
 });
 

@@ -502,7 +502,7 @@ async function codebookView() {
   const st = codebookState ||= { q: '', coder: '', unassigned: false, selected: new Set(), focus: null };
   let tags = [], codes = [], users = [];
   const ac = new AbortController();
-  cleanup = () => ac.abort();
+  cleanup = () => { ac.abort(); st.llmSimilar?.ctrl.abort(); };
 
   const cols = h('div', { class: 'codebook' });
   const excerptCol = h('section', { class: 'col excerpts' });
@@ -945,8 +945,64 @@ async function codebookView() {
         h('div', { class: 'chips' }, similar.map(o => h('button', {
           class: 'chip', style: { '--c': o.color }, title: o.code ? `In code “${o.code}”` : 'Unassigned', onclick: () => compare([t.id, o.id]),
         }, tagLabel(o), h('span', { class: 'muted' }, ` (${o.uses})`))))),
+      llmHosts.hosts.length > 0 && llmSimilarBox(t),
       ex.length ? ex.map(excerptEl) : h('div', { class: 'empty' }, 'This tag has no excerpts.'),
     ];
+  }
+
+  // Asks the local LLM which other tags mean the same as this one. Results survive panel re-renders.
+  function llmSimilarBox(t) {
+    const s = st.llmSimilar?.tagId === t.id ? st.llmSimilar : null;
+    const body = h('div', { class: 'form' });
+    const fill = () => {
+      const picker = llmPicker();
+      const status = h('span', { class: 'muted small', id: 'llm-sim-status' }, s?.running ? 'Asking the model…' : '');
+      const go = h('button', { type: 'button', class: 'small', disabled: !!s?.running, onclick: async () => {
+        let choice;
+        try { choice = picker.get(); } catch (x) { return toast(x.message); }
+        st.llmSimilar?.ctrl.abort();
+        const job = st.llmSimilar = { tagId: t.id, running: true, ctrl: new AbortController() };
+        go.disabled = true;
+        status.textContent = 'Asking the model…';
+        try {
+          const { id } = await POST('/llm/similar-tags', { ...choice, tag_id: t.id });
+          job.result = await runJob(id, p => {
+            const el = document.getElementById('llm-sim-status');
+            if (el) el.textContent = `Asking the model… batch ${p.step} of ${p.steps} · ${p.chars.toLocaleString()} characters`;
+          }, job.ctrl.signal);
+        } catch (x) {
+          if (!job.ctrl.signal.aborted) toast(x.message);
+          if (st.llmSimilar === job) st.llmSimilar = null;
+        }
+        job.running = false;
+        if (st.focus?.type === 'tag' && st.focus.id === t.id) loadExcerpts();
+      } }, s?.result ? 'Ask again' : 'Find similar tags');
+      const live = m => tags.filter(x => m.tag_ids.includes(x.id));
+      const matches = (s?.result?.matches || []).filter(m => live(m).length);
+      const ids = strength => matches.filter(m => !strength || m.strength === strength).flatMap(m => live(m).map(x => x.id));
+      setKids(body,
+        h('p', { class: 'muted small' }, 'Sends this tag’s name and excerpts, plus every other tag name with one excerpt each, to your own Ollama server.'),
+        picker.el, h('div', { class: 'row' }, go, status),
+        s?.result && (matches.length ? [
+          h('div', { class: 'small muted' }, `${s.result.model} on ${s.result.host}. Click a tag to compare excerpts side by side.`),
+          matches.map(m => h('div', { class: 'llm-match' },
+            h('div', { class: 'row' },
+              h('button', { class: 'chip', style: { '--c': live(m)[0].color }, onclick: () => compare([t.id, ...live(m).map(x => x.id)]) },
+                m.name, h('span', { class: 'muted' }, ` · ${live(m).map(x => x.coder).join(', ')}`)),
+              h('span', { class: 'badge' + (m.strength === 'same' ? ' strong' : '') }, m.strength === 'same' ? 'same concept' : 'related'),
+              live(m).filter(x => x.code).slice(0, 1).map(x => h('span', { class: 'muted small' }, `in “${x.code}”`))),
+            h('div', { class: 'muted small' }, m.reason))),
+          h('div', { class: 'row' },
+            ids('same').length > 0 && h('button', { class: 'small primary', onclick: () => compare([t.id, ...ids('same')]) }, 'Compare all “same concept”'),
+            h('button', { class: 'small', onclick: () => compare([t.id, ...ids()]) }, 'Compare all suggestions')),
+        ] : h('p', { class: 'muted small' }, `${s.result.model} found no tags that mean the same as “${t.name}”.`)));
+    };
+    const open = !!(st.llmSimilarOpen || s);
+    if (open) fill();
+    return h('details', { class: 'ai', open, ontoggle: e => {
+      st.llmSimilarOpen = e.target.open;
+      if (e.target.open && !body.childNodes.length) fill();
+    } }, h('summary', { class: 'small' }, 'Similar by meaning (local LLM)'), body);
   }
 
   function selectionPanel(selTags, ex) {

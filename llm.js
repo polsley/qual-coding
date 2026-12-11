@@ -157,6 +157,49 @@ export function mergeGroups(groups, batch, output, existingCodes, used = new Set
   return groups;
 }
 
+// ---------- similar tags for one target tag ----------
+export const SIMILAR_SCHEMA = {
+  type: 'object', required: ['matches'],
+  properties: {
+    matches: {
+      type: 'array',
+      items: {
+        type: 'object', required: ['tag', 'strength', 'reason'],
+        properties: { tag: { type: 'integer' }, strength: { type: 'string', enum: ['same', 'related'] }, reason: { type: 'string' } },
+      },
+    },
+  },
+};
+
+export const SIMILAR_SYSTEM = `You help a qualitative research team clean up their tags before building a codebook.
+Given one TARGET tag (with example excerpts) and a numbered list of CANDIDATE tags, find the candidates that could be merged with the target.
+- strength "same": the candidate expresses the same concept (synonym, spelling variant, different wording), so a careful coder would apply one code to both.
+- strength "related": clearly overlapping or a narrower/broader version of the target that the team should look at before deciding.
+- Judge by meaning, using the excerpts, not by shared words alone. Leave out anything merely on the same broad topic.
+- reason: one short sentence. Refer to tags by name, never by number.
+- Return an empty list if nothing fits. Most candidates should NOT be listed.`;
+
+export function similarPrompt(target, items) {
+  return [
+    `TARGET TAG: "${target.name}"`,
+    'TARGET EXCERPTS:', target.samples.length ? target.samples.map(q => `- "${clip(q, 300)}"`).join('\n') : '(none)', '',
+    'CANDIDATE TAGS:',
+    ...items.map((it, i) => `[${i + 1}] "${it.name}"${it.samples[0] ? ` — e.g. "${clip(it.samples[0], 140)}"` : ''}`),
+  ].join('\n');
+}
+
+// Maps the model's numbered matches back to candidate items, dropping invalid or repeated numbers.
+export function collectMatches(batch, output, seen = new Set()) {
+  const out = [];
+  for (const m of output?.matches || []) {
+    const it = batch[m.tag - 1];
+    if (!it || seen.has(it)) continue;
+    seen.add(it);
+    out.push({ item: it, strength: m.strength === 'same' ? 'same' : 'related', reason: clip(m.reason || '', 300) });
+  }
+  return out;
+}
+
 // ---------- definition drafting ----------
 export const DEFINE_SCHEMA = {
   type: 'object', required: ['definition', 'inclusion', 'exclusion'],

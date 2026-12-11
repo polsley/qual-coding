@@ -194,6 +194,8 @@ dialog .row select { width: auto; }
 .suggestion .stack { display: flex; flex-direction: column; gap: 4px; }
 details.ai { border: 1px dashed var(--line); border-radius: 6px; padding: 6px 10px; }
 details.ai summary { cursor: pointer; }
+.llm-match { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; border-top: 1px solid var(--line); }
+.badge.strong { background: #dff3e6; color: #1d6b40; }
 
 #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--danger); color: #fff; padding: 10px 16px; border-radius: 6px; z-index: 100; box-shadow: 0 6px 20px rgba(0,0,0,.2); }
 #toast.ok { background: #2e8b57; }

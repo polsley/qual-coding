@@ -43,12 +43,13 @@ docker run -d -p 3000:3000 -e PASSCODE=... -v qual-data:/data qual-coding
 
 ## Local LLM assistance (optional)
 
-If `OLLAMA_HOSTS` is set, the Review & Codebook page gets two extra tools. Both run on your own Ollama servers: the app server makes the requests, and browsers never contact Ollama directly. No project data goes to any other service.
+If `OLLAMA_HOSTS` is set, the Review & Codebook page gets three extra tools. Both run on your own Ollama servers: the app server makes the requests, and browsers never contact Ollama directly. No project data goes to any other service.
 
 - **Suggest codes (LLM)**: the model reads each unassigned tag name, or only the tags you selected, together with up to 3 excerpts per tag. It then proposes codes that group similar tags, with draft definitions and inclusion/exclusion criteria. Large tag sets are sent in batches, and codes from earlier batches are passed along so names stay consistent. You review every suggestion: rename codes, remove tags, add ungrouped tags, untick groups, then apply. Suggestions are kept until you apply or discard them, as long as the page stays open.
+- **Similar by meaning** (in a tag's panel, below the word-based "Similar tags"): sends the tag's name and excerpts, plus every other tag name with one excerpt each. The model lists tags that express the *same concept*, or are *related* and worth checking, each with a short reason. Click one, or "Compare all", to read the excerpts side by side, then merge them into a code as usual.
 - **Draft with local LLM** (in the code editor): drafts or improves a code's definition and criteria from its tags, up to 15 excerpts, and the names of the other codes.
 
-In both tools you first choose a server by name. The app then asks that server which models it has installed, and you pick one. The last server you used, and the last model on each server, are remembered in your browser.
+In each tool you first choose a server by name. The app then asks that server which models it has installed, and you pick one. The last server you used, and the last model on each server, are remembered in your browser.
 
 Jobs run in the background on the server and the page polls for progress, so slow models never hit proxy timeouts. Wake-on-LAN sends a broadcast packet from the app server, so it only works if that machine is on the same LAN (under Docker, use `--network host`).
 
