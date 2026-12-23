@@ -1,8 +1,8 @@
 // Checks the optimized analysis pipeline against a deliberately naive re-implementation.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDataset, computeCooccurrence, computeIRR, segment } from '../analysis.js';
-import { cohenKappa, fleissKappa, krippendorffNominal, mulberry32 } from '../stats.js';
+import { buildDataset, computeCooccurrence, computeCounts, computeIRR, segment } from '../analysis.js';
+import { cohenKappa, fisherExact, fleissKappa, homogeneityTest, krippendorffNominal, mulberry32 } from '../stats.js';
 
 const close = (a, b, msg) => {
   if (a == null || b == null) return assert.equal(a ?? null, b ?? null, msg);
@@ -14,6 +14,62 @@ test('segmentation', () => {
   const cut = unit => segment(text, unit).map(s => text.slice(s.start, s.end));
   assert.deepEqual(cut('paragraph'), ['Hello there. How are you?', 'I am "fine!" Thanks', 'ok']);
   assert.deepEqual(cut('sentence'), ['Hello there.', 'How are you?', 'I am "fine!"', 'Thanks', 'ok']);
+});
+
+const cutTurns = text => segment(text, 'turn').map(s => [s.speaker, text.slice(s.start, s.end)]);
+
+test('speaker turns join timestamped lines and split at mid-line and untimed speaker changes', () => {
+  const text = ['0.03 2.5 -> Ann Lee: Hi there', '', 'No Time Stamp -> Bo: Okay sure 23.9 27.5 -> Ann Lee: Yes.', '',
+    '27.6 28 -> Ann Lee: Note: go on.', 'unlabeled line', 'Bo: fine', 'Reminder: not a speaker'].join('\n');
+  assert.deepEqual(cutTurns(text), [
+    ['Ann Lee', 'Hi there'], ['Bo', 'Okay sure'],
+    ['Ann Lee', 'Yes.\n\n27.6 28 -> Ann Lee: Note: go on.\nunlabeled line'], ['Bo', 'fine\nReminder: not a speaker'],
+  ]);
+});
+
+test('speaker turns work without timestamps, with VTT cues, and fall back to lines', () => {
+  assert.deepEqual(cutTurns('A: one\nA: two\nB: three\nB: four'), [['A', 'one\nA: two'], ['B', 'three\nB: four']]);
+  const vtt = '1\n00:00:01,000 --> 00:00:02,000\nA: x\n\n2\n00:00:02,000 --> 00:00:03,000\nA: y\n\n3\n00:00:03,000 --> 00:00:04,000\nB: z\n\nB: w';
+  assert.deepEqual(segment(vtt, 'turn').map(s => s.speaker), [null, 'A', 'B']);
+  assert.deepEqual(cutTurns('Just prose.\nNote: one thing.\nMore.'), [[undefined, 'Just prose.'], [undefined, 'Note: one thing.'], [undefined, 'More.']]);
+});
+
+test('coders marking different lines of one turn agree by turn but not by line', () => {
+  const content = '0 1 -> A: first part\n\n1 2 -> A: middle part\n\n2 3 -> A: last part\n\n3 4 -> B: reply\n\n4 5 -> A: other';
+  const at = s => ({ start_pos: content.indexOf(s), end_pos: content.indexOf(s) + s.length });
+  const p = {
+    docs: [{ id: 1, title: 'D', content }], coders: [{ id: 1, name: 'x' }, { id: 2, name: 'y' }], codes: [{ id: 1, name: 'K', parent_id: null }],
+    tags: [{ id: 1, name: 'k', code_id: 1 }, { id: 2, name: 'k', code_id: 1 }],
+    anns: [{ doc_id: 1, user_id: 1, tag_id: 1, ...at('first') }, { doc_id: 1, user_id: 2, tag_id: 2, ...at('last') }],
+  };
+  const alpha = unit => computeIRR(buildDataset({ ...p, unit }), { bootstrap: 0 }).rows[0].alpha;
+  assert.equal(alpha('turn'), 1);
+  assert.ok(alpha('paragraph') < 0);
+});
+
+test('counts: totals add up, exact duplicates count once, uncategorized are reported', () => {
+  const p = randomProject(8);
+  p.anns.push({ ...p.anns.find(a => p.tags.find(t => t.id === a.tag_id).code_id), id: 9999 });
+  const c = computeCounts(buildDataset({ ...p, unit: 'sentence', by: 'code' }), { permutations: 200 });
+  const sum = xs => xs.reduce((s, x) => s + x, 0);
+  assert.equal(c.total_highlights + c.uncategorized, new Set(p.anns.map(a => [a.doc_id, a.user_id, a.tag_id, a.start_pos, a.end_pos].join())).size);
+  assert.equal(sum(c.rows.map(r => r.highlights)), c.total_highlights);
+  for (const r of c.rows) {
+    assert.equal(sum(r.per_coder), r.highlights);
+    assert.equal(sum(r.per_document), r.highlights);
+    assert.ok(r.test.q >= r.test.p && r.test.q <= 1);
+    assert.equal(r.units, naiveRows(p, p.coders, 'sentence', 'code', r.key).filter(x => x.includes(1)).length);
+  }
+});
+
+test('homogeneity test: chi-square by hand, permutation p matches Fisher for two equal groups', () => {
+  const t = homogeneityTest([8, 2], [20, 20], 20000, 1);
+  close(t.chi2, 4.8, 'chi2');
+  close(t.v, Math.sqrt(4.8 / 40), 'V');
+  const f = fisherExact(8, 12, 2, 18);
+  assert.ok(Math.abs(t.p - (f.p ?? f)) < 0.015, `${t.p} vs ${f.p ?? f}`);
+  assert.equal(homogeneityTest([3], [9], 10, 1), null);
+  assert.equal(homogeneityTest([0, 0], [9, 9], 10, 1), null);
 });
 
 function randomProject(seed) {

@@ -1,22 +1,64 @@
 // Turns documents + highlights into units of analysis, then computes inter-rater reliability
 // and code co-occurrence using the engine in stats.js.
 import {
-  association, bhAdjust, binaryAgreement, bootstrap, cohenKappa, fleissKappa, hashSeed, percentileCI, popcount,
+  association, bhAdjust, binaryAgreement, bootstrap, cohenKappa, fleissKappa, hashSeed, homogeneityTest, percentileCI, popcount,
 } from './stats.js';
 
-export const UNITS = ['paragraph', 'sentence', 'character'];
+export const UNITS = ['turn', 'paragraph', 'sentence', 'character'];
 export const GROUPINGS = ['code', 'theme', 'tagname'];
 export const MAX_CODERS = 30;
 const MAX_EXAMPLES = 25;
+const PERMUTATIONS = 5000;
 
-/** Split text into paragraph (= non-empty line) or sentence units, returned as trimmed [start, end) ranges. */
+// "12.3 15.8 -> Name:" or "No Time Stamp -> Name:", which can also appear in the middle of a line.
+const STAMP = /(?:\d[\d:.,]*[ \t]+\d[\d:.,]*|No Time ?Stamp)[ \t]*-{1,2}>[ \t]*(\p{L}[^:\n]{0,59}):/giu;
+// "Name:" at the start of a line, optionally after a single timestamp such as "[00:01:02]".
+const LABEL = /^[ \t]*(?:[[(]?\d[\d:.,]*[\])]?[ \t]+)?(\p{L}[^:\n]{0,39}):(?=\s)/gmu;
+const speakerKey = s => s.trim().replace(/\s+/g, ' ').toLowerCase();
+
+/**
+ * Split a transcript into speaker turns: everything one person says until someone else speaks, however many
+ * timestamped lines that spans. Returns null when no speakers can be recognized. Untimed "Name:" labels count only
+ * if the name also appears with a timestamp or, in transcripts without timestamps, if at least two labels recur.
+ */
+export function speakerTurns(content) {
+  const found = (re, extra = () => true) => [...content.matchAll(re)].filter(extra)
+    .map(m => ({ at: m.index, from: m.index + m[0].length, name: m[1].trim().replace(/\s+/g, ' ') }));
+  const stamped = found(STAMP);
+  let labels = found(LABEL, m => m[1].trim().split(/\s+/).length <= 4);
+  if (stamped.length) {
+    const known = new Set(stamped.map(m => speakerKey(m.name)));
+    labels = labels.filter(l => known.has(speakerKey(l.name)));
+  } else {
+    const uses = new Map();
+    labels.forEach(l => uses.set(speakerKey(l.name), (uses.get(speakerKey(l.name)) || 0) + 1));
+    labels = labels.filter(l => uses.get(speakerKey(l.name)) >= 2);
+    if (new Set(labels.map(l => speakerKey(l.name))).size < 2) return null;
+  }
+  const marks = [...stamped, ...labels].sort((a, b) => a.at - b.at);
+  const turns = [{ speaker: null, start: 0, end: marks[0].at }];
+  marks.forEach((m, i) => {
+    const end = marks[i + 1]?.at ?? content.length, last = turns.at(-1);
+    if (last.speaker && speakerKey(last.speaker) === speakerKey(m.name)) last.end = end;
+    else turns.push({ speaker: m.name, start: m.from, end });
+  });
+  return turns;
+}
+
+/** Split text into speaker turn, paragraph (= non-empty line) or sentence units, returned as trimmed [start, end) ranges. */
 export function segment(content, unit) {
   const out = [];
-  const push = (s, e) => {
+  const push = (s, e, extra) => {
     while (s < e && /\s/.test(content[s])) s++;
     while (e > s && /\s/.test(content[e - 1])) e--;
-    if (e > s) out.push({ start: s, end: e });
+    if (e > s) out.push({ start: s, end: e, ...extra });
   };
+  if (unit === 'turn') {
+    const turns = speakerTurns(content);
+    if (!turns) return segment(content, 'paragraph');
+    turns.forEach(t => push(t.start, t.end, { speaker: t.speaker }));
+    return out;
+  }
   const lineRe = /[^\n]+/g;
   let m;
   while ((m = lineRe.exec(content))) {
@@ -69,7 +111,7 @@ const firstAtOrAfter = (arr, x, get = v => v) => {
 /**
  * Build the unit-by-coder data. A coder counts as having coded a document if they made any highlight in it;
  * otherwise their values for that document are missing (not "absent"). A unit is coded with a category by a
- * coder if one of their highlights in that category overlaps it (sentence/paragraph) or covers it (character).
+ * coder if one of their highlights in that category overlaps it (turn/sentence/paragraph) or covers it (character).
  * Character units are the non-whitespace characters, grouped into runs with identical coding.
  */
 export function buildDataset({ docs, anns, tags, codes, coders, by = 'code', unit = 'sentence' }) {
@@ -79,7 +121,8 @@ export function buildDataset({ docs, anns, tags, codes, coders, by = 'code', uni
   const annsByDoc = new Map();
   for (const a of anns) if (coderBit.has(a.user_id)) annsByDoc.set(a.doc_id, [...(annsByDoc.get(a.doc_id) || []), a]);
 
-  const units = [], docRecs = [], applied = new Map();
+  const units = [], docRecs = [], applied = new Map(), marks = [];
+  let uncategorized = 0;
   const mark = (key, u, bit) => {
     const m = applied.get(key) || applied.set(key, new Map()).get(key);
     m.set(u, (m.get(u) || 0) | bit);
@@ -92,6 +135,13 @@ export function buildDataset({ docs, anns, tags, codes, coders, by = 'code', uni
     const rec = { id: doc.id, title: doc.title, content: doc.content, present, first: units.length };
     docRecs.push(rec);
     const mapped = dAnns.filter(a => tagCat.has(a.tag_id));
+    uncategorized += dAnns.length - mapped.length;
+    // Merging tags can leave a coder with the same category twice on the same passage; count that once.
+    const distinct = new Map(mapped.map(a => {
+      const key = tagCat.get(a.tag_id);
+      return [`${key}|${a.user_id}|${a.start_pos}|${a.end_pos}`, { key, doc: rec, user_id: a.user_id, start: a.start_pos, end: a.end_pos }];
+    }));
+    for (const m of distinct.values()) marks.push(m);
     if (unit === 'character') {
       const text = doc.content, pre = new Int32Array(text.length + 1);
       for (let i = 0; i < text.length; i++) pre[i + 1] = pre[i] + (/\s/.test(text[i]) ? 0 : 1);
@@ -108,6 +158,11 @@ export function buildDataset({ docs, anns, tags, codes, coders, by = 'code', uni
       }
     } else {
       const segs = segment(doc.content, unit);
+      if (unit === 'turn') {
+        const speakers = new Map();
+        for (const s of segs) if (s.speaker) speakers.set(s.speaker, (speakers.get(s.speaker) || 0) + 1);
+        rec.speakers = [...speakers].map(([name, turns]) => ({ name, turns }));
+      }
       const base = units.length;
       segs.forEach(s => units.push({ doc: rec, start: s.start, end: s.end, w: 1 }));
       for (const a of mapped) {
@@ -118,7 +173,7 @@ export function buildDataset({ docs, anns, tags, codes, coders, by = 'code', uni
     rec.units = units.length - rec.first;
   }
   const catList = [...cats.values()].filter(c => applied.has(c.key)).sort((a, b) => a.name.localeCompare(b.name));
-  return { by, unit, coders, units, docs: docRecs, cats: catList, applied };
+  return { by, unit, coders, units, docs: docRecs, cats: catList, applied, marks, uncategorized };
 }
 
 // Stats for one category from its unit "signatures" (which coders were present, which applied the code).
@@ -146,6 +201,20 @@ function collectSignatures(ds, key) {
     s.w += u.w;
   });
   return [...sigs.values()];
+}
+
+const EXAMPLE_CHARS = 400;
+// Text of a unit for display. Long units start at the first highlight in question, so the disputed passage is visible.
+function exampleText(ds, u, key) {
+  let from = u.start;
+  if (u.end - u.start > EXAMPLE_CHARS) {
+    const starts = ds.marks.filter(m => m.key === key && m.doc === u.doc && m.start < u.end && m.end > u.start).map(m => m.start);
+    from = Math.max(u.start, Math.min(...starts));
+  }
+  const to = Math.min(u.end, from + EXAMPLE_CHARS);
+  let text = u.doc.content.slice(from, to);
+  if (ds.unit === 'turn') text = text.replace(STAMP, ' ').replace(/\s+/g, ' ').trim();
+  return (from > u.start ? '…' : '') + text + (to < u.end ? '…' : '');
 }
 
 /** Inter-rater reliability per category plus a pooled row. Returns null when fewer than two coders. */
@@ -196,7 +265,7 @@ export function computeIRR(ds, { bootstrap: B = 1000, maxDraws = 2e8 } = {}) {
       const names = test => ds.coders.filter((c, r) => test(1 << r)).map(c => c.name);
       examples.push({
         doc_id: u.doc.id, doc_title: u.doc.title, start: u.start, end: u.end,
-        text: u.doc.content.slice(u.start, Math.min(u.end, u.start + 400)) + (u.end - u.start > 400 ? '…' : ''),
+        text: exampleText(ds, u, cat.key),
         applied_by: names(b => coded & b), not_applied_by: names(b => present & b && !(coded & b)),
       });
     });
@@ -251,5 +320,40 @@ export function computeCooccurrence(ds) {
     frequencies: members.map(m => ({ ...m.cat, units: m.n, share: N ? m.n / N : null, documents: m.docs }))
       .sort((x, y) => y.units - x.units),
     pairs,
+  };
+}
+
+/**
+ * Descriptive counts per category: highlights (overall, per coder, per document), units and documents reached,
+ * plus a permutation test of whether the share of coded units differs between documents (BH-adjusted).
+ */
+export function computeCounts(ds, { permutations = PERMUTATIONS } = {}) {
+  const total = ds.marks.length, discrete = ds.unit !== 'character';
+  const rows = ds.cats.map(cat => {
+    const marks = ds.marks.filter(m => m.key === cat.key);
+    const perDoc = ds.docs.map(d => marks.filter(m => m.doc === d).length);
+    const mean = marks.length / ds.docs.length;
+    const row = {
+      ...cat, highlights: marks.length, share: total ? marks.length / total : null,
+      documents: perDoc.filter(n => n > 0).length,
+      per_coder: ds.coders.map(c => marks.filter(m => m.user_id === c.id).length), per_document: perDoc,
+      mean_per_document: mean,
+      sd_per_document: ds.docs.length > 1 ? Math.sqrt(sum2(perDoc.map(n => (n - mean) ** 2)) / (ds.docs.length - 1)) : null,
+      units: null, unit_share: null, test: null,
+    };
+    if (discrete) {
+      const coded = ds.docs.map(() => 0), docIndex = new Map(ds.docs.map((d, j) => [d, j]));
+      for (const u of ds.applied.get(cat.key).keys()) coded[docIndex.get(ds.units[u].doc)]++;
+      row.units = sum2(coded);
+      row.unit_share = row.units / ds.units.length;
+      row.test = homogeneityTest(coded, ds.docs.map(d => d.units), permutations, hashSeed(`${ds.by}|${ds.unit}|${cat.key}`));
+    }
+    return row;
+  }).sort((a, b) => b.highlights - a.highlights || a.name.localeCompare(b.name));
+  const tested = rows.filter(r => r.test);
+  bhAdjust(tested.map(r => r.test.p)).forEach((q, i) => { tested[i].test.q = q; });
+  return {
+    total_highlights: total, uncategorized: ds.uncategorized, permutations,
+    uneven_coders: new Set(ds.docs.map(d => popcount(d.present))).size > 1, rows,
   };
 }

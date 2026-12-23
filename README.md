@@ -7,9 +7,10 @@ A small self-hosted web app for team qualitative coding:
 3. **Review together.** The *Review & Codebook* page lists every coder's tags, with identical names grouped together. You can merge tags into one tag name ("Merge tags"; each coder keeps their own highlights), select tags or drag them onto a code to group them, nest codes under themes, and write definitions plus inclusion/exclusion criteria. Click any tag or code to read all its excerpts side by side.
 4. **Export** the codebook (CSV/JSON) and every excerpt (CSV) for analysis or appendices.
 5. **Analyze** on the *Analysis* page:
+   - **Code counts**: highlights per category (overall, per coder, per document), how many units and documents each one reaches, a test of whether its use differs between documents, and a ready-to-edit results paragraph.
    - **Inter-rater reliability** for each category: Krippendorff's α (nominal), Cohen's κ for 2 coders or Fleiss' κ for 3 or more, a z-test of κ against 0, pairwise % agreement, and bootstrap 95% CIs. Click a row to read the exact passages where coders disagreed, with links into each document.
    - **Code co-occurrence**: Fisher's exact test for each pair of categories, with Benjamini–Hochberg correction, lift, Jaccard, φ and odds ratios.
-   - A ready-to-edit **methods paragraph** and CSV downloads of both tables.
+   - A ready-to-edit **methods paragraph** and CSV downloads of every table.
 
 After the codebook exists, the "Codebook codes" section of the tagging popup lets coders apply shared codes directly in later rounds of coding.
 
@@ -74,7 +75,9 @@ The trailing `/` on `proxy_pass` matters. Without it, nginx forwards `/qual-codi
 ## How the analysis works
 
 - **Categories**: you can compare codebook codes, top-level themes (with sub-codes rolled up into their parent), or identical tag names (case-insensitive). Tag names are useful before a codebook exists.
-- **Units**: sentences or paragraphs/lines. A unit counts as coded by a coder when one of their highlights in that category overlaps it. Character units are also available, in the style of NVivo. They are descriptive only: because characters aren't independent, p-values, CIs and co-occurrence tests are not reported for them.
+- **Units**: speaker turns (the default), sentences or lines. A speaker turn is everything one person says until someone else speaks, however many timestamped lines that spans, so two coders who mark different parts of the same answer count as overlapping. Speakers are recognized from `12.3 15.8 -> Name:` or `No Time Stamp -> Name:` (also in the middle of a line), and from `Name:` at the start of a line. Documents without recognizable speakers fall back to lines. "How the documents were split" in the results lists the speakers found; a misspelled name counts as another person. Long turns are a lenient unit, because coders can agree on a turn while marking different passages in it, so report which unit you used.
+- **Code counts**: each coder's highlights are counted separately, while unit counts include a unit once no matter how many people coded it. The between-documents test compares the share of coded units per document using chi-square with a seeded permutation p-value (reliable for small counts), Cramér's V as effect size, and Benjamini–Hochberg correction. It treats units as independent, and is exploratory.
+- **Overlap**: a unit counts as coded by a coder when one of their highlights in that category overlaps it. Character units are also available, in the style of NVivo. They are descriptive only: because characters aren't independent, p-values, CIs and co-occurrence tests are not reported for them.
 - **Missing data**: if a coder made no highlights in a document, their values for that document are treated as missing rather than "not coded". Krippendorff's α handles missing data. Cohen's κ uses only units both coders coded, and Fleiss' κ uses only units every coder coded.
 - **Bootstrap**: CIs are percentile intervals from resampling units with a fixed seed, so results are reproducible. "P(α < .667)" is the share of resamples that fall below Krippendorff's threshold for tentative conclusions. The number of resamples is reduced automatically on very large projects, and the page tells you when that happens.
 - **Verification**: the engine (`stats.js`, `analysis.js`) is checked against statsmodels, scipy and the `krippendorff` package, plus a naive re-implementation of the unit pipeline. Run `npm test`.

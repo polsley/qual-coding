@@ -180,6 +180,8 @@ table.stats tr.detail td { white-space: normal; background: #fafbfc; }
 table.stats tr.pooled td { font-weight: 600; border-top: 2px solid var(--line); }
 table.stats tr.sig td { background: #f2f8f4; }
 .tiny { font-size: .75em; }
+.bar-cell { width: 140px; min-width: 80px; }
+.bar { height: 12px; min-width: 2px; border-radius: 3px; background: var(--c); }
 .disagreements { display: flex; flex-direction: column; gap: 8px; max-width: 900px; }
 .methods p { line-height: 1.6; }
 dialog.modal { border: none; border-radius: 10px; padding: 20px; width: min(560px, 92vw); box-shadow: 0 20px 60px rgba(0,0,0,.25); }

@@ -215,3 +215,28 @@ export function percentileCI(values, B, level = 0.95) {
   if (!B || ok.length < 0.9 * B) return null;
   return [quantile(ok, (1 - level) / 2), quantile(ok, 1 - (1 - level) / 2)];
 }
+
+/**
+ * Does the share of coded units differ between documents? coded[j] of totals[j] units in document j are coded.
+ * Pearson chi-square with a Monte Carlo permutation p-value (valid for small counts) and Cramér's V.
+ */
+export function homogeneityTest(coded, totals, B, seed) {
+  const n = sum(coded), N = sum(totals);
+  if (totals.filter(t => t > 0).length < 2 || n === 0 || n === N) return null;
+  const spread = (counts, k) => counts.reduce((s, o, j) => (totals[j] ? s + (o - (k * totals[j]) / N) ** 2 / totals[j] : s), 0);
+  const observed = spread(coded, n);
+  const chi2 = observed * N * (1 / n + 1 / (N - n));
+  const pool = totals.flatMap((t, j) => Array(t).fill(j));
+  const draws = Math.min(n, N - n), rand = mulberry32(seed);
+  let extreme = 0;
+  for (let b = 0; b < B; b++) {
+    const counts = totals.map(() => 0);
+    for (let i = 0; i < draws; i++) {
+      const k = i + Math.floor(rand() * (N - i));
+      [pool[i], pool[k]] = [pool[k], pool[i]];
+      counts[pool[i]]++;
+    }
+    if (spread(counts, draws) >= observed - 1e-9) extreme++;
+  }
+  return { chi2, v: Math.sqrt(chi2 / N), p: (extreme + 1) / (B + 1) };
+}

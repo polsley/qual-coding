@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import mammoth from 'mammoth';
 import { batchItems, chatJSON, collectMatches, SIMILAR_SCHEMA, SIMILAR_SYSTEM, similarPrompt, DEFINE_SCHEMA, DEFINE_SYSTEM, definePrompt, GROUP_SCHEMA, GROUP_SYSTEM, groupingPrompt, hostStatus, mergeGroups, parseHosts, wake } from './llm.js';
-import { buildDataset, computeCooccurrence, computeIRR, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
+import { buildDataset, computeCooccurrence, computeCounts, computeIRR, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const PASSCODE = process.env.PASSCODE || '';
@@ -519,7 +519,7 @@ api('get', '/analysis/options', () => ({
 
 function runAnalysis(q) {
   const by = GROUPINGS.includes(q.by) ? q.by : 'code';
-  const unit = UNITS.includes(q.unit) ? q.unit : 'sentence';
+  const unit = UNITS.includes(q.unit) ? q.unit : 'turn';
   const ids = v => (v === undefined ? null : String(v).split(',').filter(Boolean).map(Number).filter(Number.isInteger));
   const coderIds = ids(q.coders), docIds = ids(q.docs);
   const bootstrap = Math.max(0, Math.min(5000, Math.floor(Number(q.bootstrap ?? 1000)) || 0));
@@ -535,8 +535,9 @@ function runAnalysis(q) {
   });
   return {
     settings: { by, unit, bootstrap }, coders,
-    documents: ds.docs.map(d => ({ id: d.id, title: d.title, units: d.units })),
+    documents: ds.docs.map(d => ({ id: d.id, title: d.title, units: d.units, speakers: d.speakers })),
     n_units: ds.units.length,
+    counts: computeCounts(ds),
     irr: computeIRR(ds, { bootstrap }),
     cooccurrence: computeCooccurrence(ds),
   };
@@ -558,8 +559,18 @@ api('get', '/analysis/irr.csv', (req, res) => {
     [...irr.rows.map(x => row(x.name, x, x.per_coder.map(c => num(c.rate)))),
       row('(pooled across categories)', irr.pooled, r.coders.map(() => ''))]);
 });
+api('get', '/analysis/counts.csv', (req, res) => {
+  const { counts, coders, documents, settings } = runAnalysis({ ...req.query, bootstrap: 0 });
+  sendCsv(res, 'code-counts.csv',
+    ['Category', 'Highlights', 'Share of highlights', `Units coded (${settings.unit})`, 'Share of units', 'Documents with category',
+      'Documents analyzed', 'Mean per document', 'SD per document', ...coders.map(c => `Highlights by ${c.name}`),
+      ...documents.map(d => `Highlights in ${d.title}`), 'Chi-square across documents', "Cramer's V", 'Permutation p', 'BH q'],
+    counts.rows.map(r => [r.name, r.highlights, num(r.share), r.units ?? '', num(r.unit_share), r.documents, documents.length,
+      num(r.mean_per_document), num(r.sd_per_document), ...r.per_coder, ...r.per_document,
+      num(r.test?.chi2), num(r.test?.v), num(r.test?.p), num(r.test?.q)]));
+});
 api('get', '/analysis/cooccurrence.csv', (req, res) => {
-  const co = runAnalysis(req.query).cooccurrence || fail(400, 'Co-occurrence needs sentence or paragraph units');
+  const co = runAnalysis(req.query).cooccurrence || fail(400, 'Co-occurrence needs speaker turn, sentence or line units');
   sendCsv(res, 'cooccurrence.csv',
     ['Code A', 'Code B', 'Both', 'A only', 'B only', 'Neither', 'Expected both', 'Lift', 'Jaccard', 'Phi', 'Odds ratio',
       'OR uses +0.5 correction', 'Fisher p', 'BH q'],
