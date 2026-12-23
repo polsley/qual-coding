@@ -510,6 +510,7 @@ async function codebookView() {
     h('div', { class: 'row' },
       h('h2', {}, 'Review & Codebook'), h('div', { class: 'spacer' }),
       h('button', { onclick: () => load() }, 'Refresh'),
+      h('button', { onclick: snapshotDialog, title: 'Save or restore all highlights, tags and codes' }, 'Snapshots'),
       h('a', { class: 'button', href: 'api/export/codebook.csv' }, 'Codebook CSV'),
       h('a', { class: 'button', href: 'api/export/codebook.json' }, 'Codebook JSON'),
       h('a', { class: 'button', href: 'api/export/excerpts.csv' }, 'All excerpts CSV')),
@@ -674,6 +675,64 @@ async function codebookView() {
     ids.forEach(i => st.selected.delete(i));
     await load();
     toast(`Deleted ${plural(r.deleted, 'tag')}`, true);
+  }
+
+  async function snapshotDialog() {
+    const contents = s => [plural(s.highlights, 'highlight'), plural(s.tags, 'tag'), plural(s.codes, 'code')].join(', ');
+    const name = h('input', { class: 'grow', required: true, maxlength: 100, placeholder: 'e.g. Before merging single-excerpt codes', 'aria-label': 'Snapshot name' });
+    const save = h('button', { class: 'primary' }, 'Save snapshot');
+    const now = h('p', { class: 'small' }), list = h('div', { class: 'form' });
+    let current;
+    const button = (label, cls, fn) => h('button', { type: 'button', class: 'small ' + cls, onclick: async e => {
+      e.target.disabled = true;
+      try { await fn(); } catch (x) { if (!x.silent) toast(x.message); } finally { e.target.disabled = false; }
+    } }, label);
+    const refresh = async () => {
+      const r = await GET('/snapshots');
+      current = r.current;
+      now.textContent = `Right now: ${contents(current)}.`;
+      setKids(list, r.snapshots.length ? r.snapshots.map(row) : h('p', { class: 'muted' }, 'No snapshots yet.'));
+    };
+    const row = s => h('div', { class: 'suggestion' },
+      h('div', { class: 'row' }, h('strong', { class: 'grow' }, s.name), s.automatic && h('span', { class: 'badge' }, 'automatic')),
+      h('div', { class: 'muted small' }, s.damaged ? 'This file cannot be read.'
+        : `${new Date(s.created_at).toLocaleString()} · ${s.created_by} · ${contents(s)}`),
+      h('div', { class: 'row' },
+        !s.damaged && button('Restore', '', async () => {
+          if (!confirm([`Go back to “${s.name}”?`,
+            `This replaces everyone’s highlights, tags and codes (now ${contents(current)}) with the snapshot’s (${contents(s)}). Work that any coder did since then is removed.`,
+            'The current state is saved as a snapshot first, so you can undo this. Documents added since then stay.'].join('\n\n'))) return;
+          await POST(`/snapshots/${s.id}/restore`);
+          st.suggestions = st.focus = null;
+          st.llmSimilar?.ctrl.abort();
+          st.llmSimilar = null;
+          st.selected.clear();
+          await Promise.all([load(), refresh()]);
+          toast(`Restored “${s.name}”`, true);
+        }),
+        h('a', { class: 'button small', href: `api/snapshots/${s.id}/download` }, 'Download'),
+        h('div', { class: 'spacer' }),
+        button('Delete', 'danger', async () => {
+          if (!confirm(`Delete the snapshot “${s.name}”? You will no longer be able to go back to it. Your current work is not affected.`)) return;
+          await DEL(`/snapshots/${s.id}`);
+          await refresh();
+        })));
+    const dlg = modal('Snapshots', h('div', { class: 'form' },
+      h('p', { class: 'muted small' }, 'A snapshot saves every coder’s highlights, tags and the codebook, so you can go back after trying something.'),
+      now, h('div', { class: 'row' }, name, save), list),
+    h('button', { type: 'button', onclick: () => dlg.close() }, 'Close'));
+    dlg.classList.add('wide');
+    dlg.querySelector('form').addEventListener('submit', async e => {
+      e.preventDefault();
+      save.disabled = true;
+      try {
+        await POST('/snapshots', { name: name.value });
+        name.value = '';
+        await refresh();
+        toast('Snapshot saved', true);
+      } catch (x) { if (!x.silent) toast(x.message); } finally { save.disabled = false; }
+    });
+    await refresh();
   }
 
   function suggestDialog() {

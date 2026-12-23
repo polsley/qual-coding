@@ -28,7 +28,7 @@ button, .button {
 }
 button:hover, .button:hover { border-color: #c3c8d0; text-decoration: none; }
 button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.small, select.small { padding: 3px 8px; font-size: .85em; }
+button.small, .button.small, select.small { padding: 3px 8px; font-size: .85em; }
 button.link { border: none; background: none; padding: 0; color: var(--accent); }
 button.link:hover { text-decoration: underline; }
 button.left { text-align: left; justify-content: flex-start; }

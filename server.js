@@ -6,6 +6,7 @@ import path from 'node:path';
 import mammoth from 'mammoth';
 import { batchItems, chatJSON, collectMatches, SIMILAR_SCHEMA, SIMILAR_SYSTEM, similarPrompt, DEFINE_SCHEMA, DEFINE_SYSTEM, definePrompt, GROUP_SCHEMA, GROUP_SYSTEM, groupingPrompt, hostStatus, mergeGroups, parseHosts, wake } from './llm.js';
 import { buildDataset, computeCooccurrence, computeCounts, computeIRR, computeQuotes, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
+import { counts, createSnapshot, listSnapshots, restoreSnapshot, snapshotPath } from './snapshots.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const PASSCODE = process.env.PASSCODE || '';
@@ -330,6 +331,26 @@ api('post', '/codes/:id/merge', req => {
     run('DELETE FROM codes WHERE id = ?', from);
   });
   return { ok: true };
+});
+
+// ---------- snapshots ----------
+const SNAPSHOT_DIR = path.join(DATA_DIR, 'snapshots');
+const snapshotFile = req => snapshotPath(SNAPSHOT_DIR, req.params.id) || fail(404, 'Snapshot not found');
+api('get', '/snapshots', () => ({ current: counts(db), snapshots: listSnapshots(SNAPSHOT_DIR) }));
+api('post', '/snapshots', req => ({
+  id: createSnapshot(db, SNAPSHOT_DIR, { name: str(req.body.name, 100) || fail(400, 'Give the snapshot a name'), by: req.user.name }),
+}));
+api('post', '/snapshots/:id/restore', req => {
+  const file = snapshotFile(req), { name } = listSnapshots(SNAPSHOT_DIR).find(s => s.id === req.params.id);
+  const undo_id = createSnapshot(db, SNAPSHOT_DIR, { name: `Before restoring “${name}”`, by: req.user.name, automatic: true });
+  return { ...restoreSnapshot(db, file), undo_id };
+});
+api('delete', '/snapshots/:id', req => { fs.rmSync(snapshotFile(req)); return { ok: true }; });
+api('get', '/snapshots/:id/download', (req, res) => {
+  const file = snapshotFile(req);
+  res.setHeader('Content-Type', 'application/vnd.sqlite3');
+  res.setHeader('Content-Disposition', `attachment; filename="qual-coding-${req.params.id}.db"`);
+  res.send(fs.readFileSync(file));
 });
 
 // ---------- local LLM assistance (Ollama on the team's own servers) ----------
