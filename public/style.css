@@ -180,6 +180,10 @@ table.stats tr.detail td { white-space: normal; background: #fafbfc; }
 table.stats tr.pooled td { font-weight: 600; border-top: 2px solid var(--line); }
 table.stats tr.sig td { background: #f2f8f4; }
 .tiny { font-size: .75em; }
+table.paper td { white-space: normal; min-width: 70px; }
+table.paper .quote { min-width: 220px; white-space: pre-wrap; }
+.figure { margin-top: 12px; }
+.figure svg { display: block; }
 .bar-cell { width: 140px; min-width: 80px; }
 .bar { height: 12px; min-width: 2px; border-radius: 3px; background: var(--c); }
 .disagreements { display: flex; flex-direction: column; gap: 8px; max-width: 900px; }

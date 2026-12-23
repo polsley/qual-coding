@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import mammoth from 'mammoth';
 import { batchItems, chatJSON, collectMatches, SIMILAR_SCHEMA, SIMILAR_SYSTEM, similarPrompt, DEFINE_SCHEMA, DEFINE_SYSTEM, definePrompt, GROUP_SCHEMA, GROUP_SYSTEM, groupingPrompt, hostStatus, mergeGroups, parseHosts, wake } from './llm.js';
-import { buildDataset, computeCooccurrence, computeCounts, computeIRR, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
+import { buildDataset, computeCooccurrence, computeCounts, computeIRR, computeQuotes, GROUPINGS, MAX_CODERS, UNITS } from './analysis.js';
 
 const PORT = Number(process.env.PORT) || 3000;
 const PASSCODE = process.env.PASSCODE || '';
@@ -521,24 +521,34 @@ function runAnalysis(q) {
   const by = GROUPINGS.includes(q.by) ? q.by : 'code';
   const unit = UNITS.includes(q.unit) ? q.unit : 'turn';
   const ids = v => (v === undefined ? null : String(v).split(',').filter(Boolean).map(Number).filter(Number.isInteger));
+  const overlap = q.overlap !== '0' && unit !== 'character';
   const coderIds = ids(q.coders), docIds = ids(q.docs);
   const bootstrap = Math.max(0, Math.min(5000, Math.floor(Number(q.bootstrap ?? 1000)) || 0));
   const coders = all(`SELECT DISTINCT u.id, u.name FROM users u JOIN annotations a ON a.user_id = u.id
     ORDER BY u.name COLLATE NOCASE`).filter(c => !coderIds || coderIds.includes(c.id));
   if (coders.length > MAX_CODERS) fail(400, `Select at most ${MAX_CODERS} coders`);
+  // Participant numbers follow upload order over all documents, so they do not change with the selection.
+  const labels = new Map(all('SELECT id FROM documents ORDER BY id').map((d, i) => [d.id, `P${i + 1}`]));
   const docs = all('SELECT id, title, content FROM documents ORDER BY title COLLATE NOCASE').filter(d => !docIds || docIds.includes(d.id));
+  const codes = all('SELECT id, name, color, parent_id, definition FROM codes');
   const ds = buildDataset({
     docs, coders, by, unit,
     anns: all('SELECT doc_id, user_id, tag_id, start_pos, end_pos FROM annotations'),
     tags: all('SELECT id, name, color, code_id FROM tags'),
-    codes: all('SELECT id, name, color, parent_id FROM codes'),
+    codes,
   });
+  const byId = new Map(codes.map(c => [c.id, c]));
+  const themeOf = c => { let r = c; while (byId.has(r.parent_id)) r = byId.get(r.parent_id); return r === c ? '' : r.name; };
+  const used = new Set(ds.cats.map(c => c.code_id)), parents = new Set(codes.map(c => c.parent_id));
   return {
-    settings: { by, unit, bootstrap }, coders,
-    documents: ds.docs.map(d => ({ id: d.id, title: d.title, units: d.units, speakers: d.speakers })),
+    codebook: Object.fromEntries(ds.cats.filter(c => c.code_id).map(c => [c.key, { theme: themeOf(byId.get(c.code_id)), definition: byId.get(c.code_id).definition }])),
+    unused_codes: by === 'code' ? codes.filter(c => !used.has(c.id) && !parents.has(c.id)).map(c => c.name) : [],
+    quotes: computeQuotes(ds),
+    settings: { by, unit, bootstrap, overlap }, coders,
+    documents: ds.docs.map(d => ({ id: d.id, title: d.title, label: labels.get(d.id), units: d.units, speakers: d.speakers })),
     n_units: ds.units.length,
-    counts: computeCounts(ds),
-    irr: computeIRR(ds, { bootstrap }),
+    counts: computeCounts(ds, { overlap }),
+    irr: computeIRR(ds, { bootstrap, overlap }),
     cooccurrence: computeCooccurrence(ds),
   };
 }
@@ -551,22 +561,23 @@ api('get', '/analysis/irr.csv', (req, res) => {
   const row = (name, x, per) => [
     name, x.units ?? '', x.units_coded ?? '', ...per, num(x.agreement), num(x.kappa?.kappa), num(x.kappa?.se0), num(x.kappa?.z),
     num(x.kappa?.p), num(x.ci?.kappa?.[0]), num(x.ci?.kappa?.[1]), num(x.alpha), num(x.ci?.alpha?.[0]), num(x.ci?.alpha?.[1]),
-    num(x.ci?.alpha_below_667), x.disagreements ?? ''];
+    num(x.ci?.alpha_below_667), x.disagreements ?? '', x.units_matched ?? '', num(x.positive_agreement), num(x.strict_alpha)];
   sendCsv(res, 'irr.csv',
     ['Category', 'Units (2+ coders)', 'Units coded by anyone', ...r.coders.map(c => `Share coded: ${c.name}`), 'Pairwise agreement',
       kName, `${kName} SE (H0)`, 'z', 'p (H0: kappa = 0)', 'Kappa 95% CI low', 'Kappa 95% CI high', "Krippendorff's alpha",
-      'Alpha 95% CI low', 'Alpha 95% CI high', 'P(alpha < .667)', 'Disagreement units'],
+      'Alpha 95% CI low', 'Alpha 95% CI high', 'P(alpha < .667)', 'Disagreement units', 'Units coded by 2+ coders',
+      'Positive agreement', 'Alpha comparing unit by unit'],
     [...irr.rows.map(x => row(x.name, x, x.per_coder.map(c => num(c.rate)))),
       row('(pooled across categories)', irr.pooled, r.coders.map(() => ''))]);
 });
 api('get', '/analysis/counts.csv', (req, res) => {
   const { counts, coders, documents, settings } = runAnalysis({ ...req.query, bootstrap: 0 });
   sendCsv(res, 'code-counts.csv',
-    ['Category', 'Highlights', 'Share of highlights', `Units coded (${settings.unit})`, 'Share of units', 'Documents with category',
+    ['Category', 'Passages', 'Passages marked by 2+ coders', 'Highlights', 'Share of highlights', `Units coded (${settings.unit})`, 'Share of units', 'Documents with category',
       'Documents analyzed', 'Mean per document', 'SD per document', ...coders.map(c => `Highlights by ${c.name}`),
-      ...documents.map(d => `Highlights in ${d.title}`), 'Chi-square across documents', "Cramer's V", 'Permutation p', 'BH q'],
-    counts.rows.map(r => [r.name, r.highlights, num(r.share), r.units ?? '', num(r.unit_share), r.documents, documents.length,
-      num(r.mean_per_document), num(r.sd_per_document), ...r.per_coder, ...r.per_document,
+      ...documents.map(d => `Highlights in ${d.title}`), ...documents.map(d => `Passages in ${d.title}`), 'Chi-square across documents', "Cramer's V", 'Permutation p', 'BH q'],
+    counts.rows.map(r => [r.name, r.passages, r.passages_shared, r.highlights, num(r.share), r.units ?? '', num(r.unit_share), r.documents, documents.length,
+      num(r.mean_per_document), num(r.sd_per_document), ...r.per_coder, ...r.per_document, ...r.passages_per_document,
       num(r.test?.chi2), num(r.test?.v), num(r.test?.p), num(r.test?.q)]));
 });
 api('get', '/analysis/cooccurrence.csv', (req, res) => {

@@ -1,7 +1,7 @@
 // Checks the optimized analysis pipeline against a deliberately naive re-implementation.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDataset, computeCooccurrence, computeCounts, computeIRR, segment } from '../analysis.js';
+import { buildDataset, computeCooccurrence, chanceAlpha, computeCounts, computeIRR, computeQuotes, segment } from '../analysis.js';
 import { cohenKappa, fisherExact, fleissKappa, homogeneityTest, krippendorffNominal, mulberry32 } from '../stats.js';
 
 const close = (a, b, msg) => {
@@ -45,6 +45,73 @@ test('coders marking different lines of one turn agree by turn but not by line',
   const alpha = unit => computeIRR(buildDataset({ ...p, unit }), { bootstrap: 0 }).rows[0].alpha;
   assert.equal(alpha('turn'), 1);
   assert.ok(alpha('paragraph') < 0);
+});
+
+const exchange = `0 1 -> Al Fox: yeah,
+
+1 2 -> Al Fox: give me a multiple choice again, and
+
+2 3 -> Al Fox: regenerate.
+
+3 4 -> Bo: and now it's about type one error
+
+4 5 -> Al Fox: the scientists, yeah, this looks good.
+
+5 6 -> Bo: ok
+
+6 7 -> Al Fox: bye
+
+7 8 -> Bo: bye`;
+function exchangeProject(spans) {
+  return {
+    docs: [{ id: 1, title: 'D', content: exchange }], coders: [{ id: 1, name: 'x' }, { id: 2, name: 'y' }],
+    codes: [{ id: 1, name: 'K', parent_id: null }], tags: [{ id: 1, name: 'k', code_id: 1 }, { id: 2, name: 'k', code_id: 1 }],
+    anns: spans.map(([user_id, from, to]) => ({ doc_id: 1, user_id, tag_id: user_id, start_pos: exchange.indexOf(from), end_pos: exchange.indexOf(to) + to.length })),
+  };
+}
+
+test('a highlight inside a longer one that crosses speakers is one agreed passage', () => {
+  const ds = buildDataset({ ...exchangeProject([[1, 'give me', 'regenerate.'], [2, 'yeah,', 'looks good.']]), unit: 'turn' });
+  const strict = computeIRR(ds, { bootstrap: 0 }).rows[0], flex = computeIRR(ds, { bootstrap: 0, overlap: true }).rows[0];
+  assert.equal(strict.disagreements, 2);
+  assert.deepEqual([flex.disagreements, flex.alpha, flex.units_matched, flex.units_coded, flex.positive_agreement], [0, 1, 1, 1, 1]);
+  assert.equal(flex.units, 4);
+  close(flex.strict_alpha, strict.alpha, 'strict');
+  assert.equal(computeCounts(ds).rows[0].passages, 1);
+  assert.deepEqual(computeQuotes(ds)['code:1'].map(q => [q.text, q.marked_by]), [['give me a multiple choice again, and regenerate.', ['x', 'y']]]);
+});
+
+test('quotes prefer the interviewee, and the document test counts a long passage once', () => {
+  const ds = buildDataset({ ...exchangeProject([[1, 'and now', 'type one error'], [1, 'the scientists', 'looks good.']]), unit: 'turn' });
+  assert.match(computeQuotes(ds)['code:1'][0].text, /scientists/);
+  const p = exchangeProject([[1, 'yeah,', 'looks good.']]);
+  p.docs.push({ id: 2, title: 'E', content: exchange });
+  p.anns.push({ ...p.anns[0], doc_id: 2, start_pos: exchange.lastIndexOf('bye'), end_pos: exchange.length });
+  const two = buildDataset({ ...p, unit: 'turn' }), test = overlap => computeCounts(two, { permutations: 50, overlap }).rows[0].test;
+  close(test(true).chi2, homogeneityTest([1, 1], [4, 6], 50, 1).chi2, 'passages');
+  close(test(false).chi2, homogeneityTest([3, 1], [6, 6], 50, 1).chi2, 'units');
+});
+
+test('a passage only one coder marked is one disagreement, and separate highlights stay separate', () => {
+  const ds = buildDataset({ ...exchangeProject([[1, 'yeah,', 'looks good.'], [2, 'bye', 'bye']]), unit: 'turn' });
+  const flex = computeIRR(ds, { bootstrap: 0, overlap: true }).rows[0];
+  assert.deepEqual([flex.disagreements, flex.units_matched, flex.units_coded], [2, 0, 2]);
+  assert.ok(flex.alpha < 0);
+  assert.match(flex.examples[0].text, /^Al Fox: yeah, give me .*regenerate\.\nBo: and now/);
+  const quote = computeQuotes(ds)['code:1'].find(q => q.speakers.length === 2);
+  assert.match(quote.text, /^Speaker 1: yeah.*\nSpeaker 2: and now/);
+});
+
+test('passage scoring equals unit scoring when no highlight spans units', () => {
+  const p = randomProject(9);
+  p.anns = p.anns.map(a => {
+    const u = segment(p.docs.find(d => d.id === a.doc_id).content, 'sentence').find(s => s.end > a.start_pos);
+    return u && { ...a, start_pos: u.start, end_pos: u.end };
+  }).filter(Boolean);
+  const ds = buildDataset({ ...p, unit: 'sentence', by: 'code' });
+  const a = computeIRR(ds, { bootstrap: 0 }), b = computeIRR(ds, { bootstrap: 0, overlap: true });
+  a.rows.forEach((r, i) => { close(b.rows[i].alpha, r.alpha, r.name); assert.equal(b.rows[i].disagreements, r.disagreements); });
+  assert.ok(Math.abs(chanceAlpha(ds)) < 0.1);
 });
 
 test('counts: totals add up, exact duplicates count once, uncategorized are reported', () => {

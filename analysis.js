@@ -1,7 +1,7 @@
 // Turns documents + highlights into units of analysis, then computes inter-rater reliability
 // and code co-occurrence using the engine in stats.js.
 import {
-  association, bhAdjust, binaryAgreement, bootstrap, cohenKappa, fleissKappa, hashSeed, homogeneityTest, percentileCI, popcount,
+  association, bhAdjust, binaryAgreement, bootstrap, cohenKappa, fleissKappa, hashSeed, homogeneityTest, mulberry32, percentileCI, popcount,
 } from './stats.js';
 
 export const UNITS = ['turn', 'paragraph', 'sentence', 'character'];
@@ -9,6 +9,8 @@ export const GROUPINGS = ['code', 'theme', 'tagname'];
 export const MAX_CODERS = 30;
 const MAX_EXAMPLES = 25;
 const PERMUTATIONS = 5000;
+const SHIFTS = 200;
+const MAX_QUOTES = 15;
 
 // "12.3 15.8 -> Name:" or "No Time Stamp -> Name:", which can also appear in the middle of a line.
 const STAMP = /(?:\d[\d:.,]*[ \t]+\d[\d:.,]*|No Time ?Stamp)[ \t]*-{1,2}>[ \t]*(\p{L}[^:\n]{0,59}):/giu;
@@ -36,11 +38,12 @@ export function speakerTurns(content) {
     if (new Set(labels.map(l => speakerKey(l.name))).size < 2) return null;
   }
   const marks = [...stamped, ...labels].sort((a, b) => a.at - b.at);
-  const turns = [{ speaker: null, start: 0, end: marks[0].at }];
+  // cuts: labels and timestamps inside a turn, which are not part of what was said.
+  const turns = [{ speaker: null, start: 0, end: marks[0].at, cuts: [] }];
   marks.forEach((m, i) => {
     const end = marks[i + 1]?.at ?? content.length, last = turns.at(-1);
-    if (last.speaker && speakerKey(last.speaker) === speakerKey(m.name)) last.end = end;
-    else turns.push({ speaker: m.name, start: m.from, end });
+    if (last.speaker && speakerKey(last.speaker) === speakerKey(m.name)) { last.end = end; last.cuts.push([m.at, m.from]); }
+    else turns.push({ speaker: m.name, start: m.from, end, cuts: [] });
   });
   return turns;
 }
@@ -56,7 +59,7 @@ export function segment(content, unit) {
   if (unit === 'turn') {
     const turns = speakerTurns(content);
     if (!turns) return segment(content, 'paragraph');
-    turns.forEach(t => push(t.start, t.end, { speaker: t.speaker }));
+    turns.forEach(t => push(t.start, t.end, { speaker: t.speaker, cuts: t.cuts }));
     return out;
   }
   const lineRe = /[^\n]+/g;
@@ -141,7 +144,8 @@ export function buildDataset({ docs, anns, tags, codes, coders, by = 'code', uni
       const key = tagCat.get(a.tag_id);
       return [`${key}|${a.user_id}|${a.start_pos}|${a.end_pos}`, { key, doc: rec, user_id: a.user_id, start: a.start_pos, end: a.end_pos }];
     }));
-    for (const m of distinct.values()) marks.push(m);
+    const docMarks = [...distinct.values()];
+    for (const m of docMarks) marks.push(m);
     if (unit === 'character') {
       const text = doc.content, pre = new Int32Array(text.length + 1);
       for (let i = 0; i < text.length; i++) pre[i + 1] = pre[i] + (/\s/.test(text[i]) ? 0 : 1);
@@ -165,9 +169,12 @@ export function buildDataset({ docs, anns, tags, codes, coders, by = 'code', uni
       }
       const base = units.length;
       segs.forEach(s => units.push({ doc: rec, start: s.start, end: s.end, w: 1 }));
-      for (const a of mapped) {
-        for (let i = firstAtOrAfter(segs, a.start_pos + 1, s => s.end); i < segs.length && segs[i].start < a.end_pos; i++)
-          mark(tagCat.get(a.tag_id), base + i, coderBit.get(a.user_id));
+      for (const m of docMarks) {
+        for (let i = firstAtOrAfter(segs, m.start + 1, s => s.end); i < segs.length && segs[i].start < m.end; i++) {
+          mark(m.key, base + i, coderBit.get(m.user_id));
+          m.first ??= base + i;
+          m.last = base + i;
+        }
       }
     }
     rec.units = units.length - rec.first;
@@ -193,6 +200,81 @@ function signatureStats(sigs, R) {
   return { ...ag, kappa: kappa && { ...kappa, method: R === 2 ? 'cohen' : 'fleiss' } };
 }
 
+/**
+ * Passages of one category: highlights that touch a common unit are chained together, across coders and however many
+ * units they span. Someone who marks one remark and someone who marks the whole exchange around it share a passage.
+ */
+export function passages(ds, key, marks = ds.marks) {
+  const discrete = ds.unit !== 'character', bit = new Map(ds.coders.map((c, i) => [c.id, 1 << i])), byDoc = new Map();
+  for (const m of marks) {
+    if (m.key !== key || (discrete && m.first === undefined)) continue;
+    (byDoc.get(m.doc) || byDoc.set(m.doc, []).get(m.doc)).push(discrete ? { m, lo: m.first, hi: m.last } : { m, lo: m.start, hi: m.end - 1 });
+  }
+  const out = [];
+  for (const [doc, spans] of byDoc) {
+    let cur = null;
+    for (const { m, lo, hi } of spans.sort((a, b) => a.lo - b.lo)) {
+      if (!cur || lo > cur.last) out.push(cur = { doc, first: lo, last: hi, coded: 0, marks: [] });
+      cur.last = Math.max(cur.last, hi);
+      cur.coded |= bit.get(m.user_id);
+      cur.marks.push(m);
+    }
+  }
+  return out;
+}
+
+// Signatures when each passage is one unit and every unit outside a passage stays as it is.
+function passageSignatures(ds, key, marks) {
+  const sigs = [], rest = new Map(ds.docs.map(d => [d, d.units]));
+  for (const p of passages(ds, key, marks)) {
+    sigs.push({ present: p.doc.present, coded: p.coded, w: 1 });
+    rest.set(p.doc, rest.get(p.doc) - (p.last - p.first + 1));
+  }
+  for (const [d, w] of rest) if (w > 0) sigs.push({ present: d.present, coded: 0, w });
+  return mergeSignatures(sigs);
+}
+
+function mergeSignatures(sigs) {
+  const out = new Map();
+  for (const s of sigs) {
+    const k = `${s.present}|${s.coded}`;
+    (out.get(k) || out.set(k, { ...s, w: 0 }).get(k)).w += s.w;
+  }
+  return [...out.values()];
+}
+
+/**
+ * Pooled passage-based alpha expected if coders placed the same highlights without regard to content: each coder's
+ * highlights are rotated by a random amount within each document, keeping their number, lengths and spacing.
+ */
+export function chanceAlpha(ds, draws = SHIFTS) {
+  const rand = mulberry32(hashSeed(`${ds.by}|${ds.unit}|shift`)), alphas = [];
+  const placed = ds.marks.filter(m => m.first !== undefined);
+  for (let b = 0; b < draws; b++) {
+    const offset = new Map(), shifted = [];
+    for (const m of placed) {
+      const k = `${m.doc.id}|${m.user_id}`, n = m.doc.units, base = m.doc.first;
+      if (!offset.has(k)) offset.set(k, Math.floor(rand() * n));
+      const first = (m.first - base + offset.get(k)) % n, last = first + m.last - m.first;
+      shifted.push({ ...m, first: base + first, last: base + Math.min(last, n - 1) });
+      if (last >= n) shifted.push({ ...m, first: base, last: base + last - n });
+    }
+    const a = signatureStats(mergeSignatures(ds.cats.flatMap(c => passageSignatures(ds, c.key, shifted))), ds.coders.length).alpha;
+    if (a != null) alphas.push(a);
+  }
+  return alphas.length ? sum2(alphas) / alphas.length : null;
+}
+
+// Of the times a coder applied the category, how often another coder did too (ignores units nobody coded).
+function positiveAgreement(sigs) {
+  let both = 0, any = 0;
+  for (const { present, coded, w } of sigs) {
+    const m = popcount(present), k = popcount(coded & present);
+    if (m > 1) { both += k * (k - 1) * w; any += k * (m - 1) * w; }
+  }
+  return any ? both / any : null;
+}
+
 function collectSignatures(ds, key) {
   const app = ds.applied.get(key) || new Map(), sigs = new Map();
   ds.units.forEach((u, i) => {
@@ -203,7 +285,24 @@ function collectSignatures(ds, key) {
   return [...sigs.values()];
 }
 
-const EXAMPLE_CHARS = 400;
+const EXAMPLE_CHARS = 600;
+
+/** What was said between two positions, one entry per speaker turn, without timestamps or repeated speaker labels. */
+function spoken(doc, start, end) {
+  doc.turns ??= segment(doc.content, 'turn');
+  return doc.turns.filter(t => t.start < end && t.end > start).map(t => {
+    let text = '', at = Math.max(start, t.start);
+    const stop = Math.min(end, t.end);
+    for (const [from, to] of t.cuts || []) {
+      if (to <= at || from >= stop) continue;
+      text += doc.content.slice(at, Math.max(at, from)) + ' ';
+      at = Math.min(to, stop);
+    }
+    return { speaker: t.speaker, text: (text + doc.content.slice(at, stop)).replace(/\s+/g, ' ').trim() };
+  }).filter(t => t.text);
+}
+const dialogue = (parts, label) => parts.map(p => (parts.length > 1 && p.speaker ? `${label(p.speaker)}: ` : '') + p.text).join('\n');
+
 // Text of a unit for display. Long units start at the first highlight in question, so the disputed passage is visible.
 function exampleText(ds, u, key) {
   let from = u.start;
@@ -212,13 +311,14 @@ function exampleText(ds, u, key) {
     from = Math.max(u.start, Math.min(...starts));
   }
   const to = Math.min(u.end, from + EXAMPLE_CHARS);
-  let text = u.doc.content.slice(from, to);
-  if (ds.unit === 'turn') text = text.replace(STAMP, ' ').replace(/\s+/g, ' ').trim();
-  return (from > u.start ? '…' : '') + text + (to < u.end ? '…' : '');
+  return (from > u.start ? '…' : '') + dialogue(spoken(u.doc, from, to), s => s) + (to < u.end ? '…' : '');
 }
 
-/** Inter-rater reliability per category plus a pooled row. Returns null when fewer than two coders. */
-export function computeIRR(ds, { bootstrap: B = 1000, maxDraws = 2e8 } = {}) {
+/**
+ * Inter-rater reliability per category plus a pooled row. Returns null when fewer than two coders.
+ * With `overlap`, overlapping highlights are compared as passages; the unit-by-unit alpha is kept as `strict_alpha`.
+ */
+export function computeIRR(ds, { bootstrap: B = 1000, maxDraws = 2e8, overlap = false } = {}) {
   const R = ds.coders.length;
   if (R < 2) return null;
   const independent = ds.unit !== 'character';
@@ -226,13 +326,13 @@ export function computeIRR(ds, { bootstrap: B = 1000, maxDraws = 2e8 } = {}) {
   let Bused = independent ? Math.min(B, Math.floor(maxDraws / Math.max(1, pairable * ds.cats.length))) : 0;
   if (Bused < 200) Bused = 0;
 
-  const allSigs = new Map();
+  const flexible = overlap && independent;
+  const allSigs = [], strictSigs = [];
   const rows = ds.cats.map(cat => {
-    const sigs = collectSignatures(ds, cat.key);
-    sigs.forEach(s => {
-      const k = `${s.present}|${s.coded}`;
-      (allSigs.get(k) || allSigs.set(k, { ...s, w: 0 }).get(k)).w += s.w;
-    });
+    const strict = collectSignatures(ds, cat.key);
+    const sigs = flexible ? passageSignatures(ds, cat.key) : strict;
+    allSigs.push(...sigs);
+    strictSigs.push(...strict);
     const st = signatureStats(sigs, R);
     const perCoder = ds.coders.map((c, r) => {
       const bit = 1 << r;
@@ -243,7 +343,7 @@ export function computeIRR(ds, { bootstrap: B = 1000, maxDraws = 2e8 } = {}) {
     let ci = null;
     if (Bused) {
       const pop = sigs.filter(s => popcount(s.present) >= 2 && s.w > 0);
-      const reps = bootstrap(pop, Bused, hashSeed(`${ds.by}|${ds.unit}|${cat.key}|${ds.coders.map(c => c.id)}`), items => {
+      const reps = bootstrap(pop, Bused, hashSeed(`${ds.by}|${ds.unit}|${cat.key}|${ds.coders.map(c => c.id)}${flexible ? '|overlap' : ''}`), items => {
         const r = signatureStats(items, R);
         return { alpha: r.alpha, kappa: r.kappa?.kappa ?? null };
       });
@@ -257,8 +357,10 @@ export function computeIRR(ds, { bootstrap: B = 1000, maxDraws = 2e8 } = {}) {
     const app = ds.applied.get(cat.key);
     const examples = [];
     let disagreements = 0;
-    ds.units.forEach((u, i) => {
-      const present = u.doc.present, coded = (app.get(i) || 0) & present, m = popcount(present), k = popcount(coded);
+    const compared = flexible ? passages(ds, cat.key).map(p => ({ doc: p.doc, start: ds.units[p.first].start, end: ds.units[p.last].end, w: 1, coded: p.coded }))
+      : ds.units.map((u, i) => ({ ...u, coded: app.get(i) || 0 }));
+    compared.forEach(u => {
+      const present = u.doc.present, coded = u.coded & present, m = popcount(present), k = popcount(coded);
       if (m < 2 || k === 0 || k === m) return;
       disagreements += u.w;
       if (examples.length >= MAX_EXAMPLES) return;
@@ -272,18 +374,25 @@ export function computeIRR(ds, { bootstrap: B = 1000, maxDraws = 2e8 } = {}) {
     if (!independent && st.kappa) Object.assign(st.kappa, { se: null, se0: null, z: null, p: null });
     return {
       ...cat, units: st.units, units_coded: sum2(sigs.filter(s => s.coded && popcount(s.present) >= 2).map(s => s.w)),
+      units_matched: sum2(sigs.filter(s => popcount(s.coded & s.present) >= 2).map(s => s.w)),
+      positive_agreement: positiveAgreement(sigs), strict_alpha: flexible ? signatureStats(strict, R).alpha : null,
       coders_using: perCoder.filter(c => c.coded > 0).length, per_coder: perCoder,
       agreement: st.agreement, alpha: st.alpha, kappa: st.kappa, ci, disagreements, examples,
     };
   });
-  const pooled = signatureStats([...allSigs.values()], R);
+  const pooled = signatureStats(mergeSignatures(allSigs), R);
   if (!independent && pooled.kappa) Object.assign(pooled.kappa, { se: null, se0: null, z: null, p: null });
   const alphas = rows.map(r => r.alpha).filter(a => a != null);
   return {
     method: R === 2 ? 'cohen' : 'fleiss', independent_units: independent,
     bootstrap: { requested: independent ? B : 0, used: Bused },
     pairable_units: pairable, rows,
-    pooled: { alpha: pooled.alpha, agreement: pooled.agreement, kappa: pooled.kappa },
+    overlap: flexible,
+    pooled: {
+      alpha: pooled.alpha, agreement: pooled.agreement, kappa: pooled.kappa, positive_agreement: positiveAgreement(allSigs),
+      strict_alpha: flexible ? signatureStats(mergeSignatures(strictSigs), R).alpha : null,
+      chance_alpha: flexible ? chanceAlpha(ds) : null,
+    },
     mean_alpha: alphas.length ? alphas.reduce((s, a) => s + a, 0) / alphas.length : null,
   };
 }
@@ -325,16 +434,19 @@ export function computeCooccurrence(ds) {
 
 /**
  * Descriptive counts per category: highlights (overall, per coder, per document), units and documents reached,
- * plus a permutation test of whether the share of coded units differs between documents (BH-adjusted).
+ * plus a permutation test of whether the share of coded units (or passages) differs between documents (BH-adjusted).
  */
-export function computeCounts(ds, { permutations = PERMUTATIONS } = {}) {
+export function computeCounts(ds, { permutations = PERMUTATIONS, overlap = false } = {}) {
   const total = ds.marks.length, discrete = ds.unit !== 'character';
   const rows = ds.cats.map(cat => {
     const marks = ds.marks.filter(m => m.key === cat.key);
     const perDoc = ds.docs.map(d => marks.filter(m => m.doc === d).length);
     const mean = marks.length / ds.docs.length;
+    const found = passages(ds, cat.key);
     const row = {
       ...cat, highlights: marks.length, share: total ? marks.length / total : null,
+      passages: found.length, passages_shared: found.filter(p => popcount(p.coded) >= 2).length,
+      passages_per_document: ds.docs.map(d => found.filter(p => p.doc === d).length),
       documents: perDoc.filter(n => n > 0).length,
       per_coder: ds.coders.map(c => marks.filter(m => m.user_id === c.id).length), per_document: perDoc,
       mean_per_document: mean,
@@ -346,14 +458,50 @@ export function computeCounts(ds, { permutations = PERMUTATIONS } = {}) {
       for (const u of ds.applied.get(cat.key).keys()) coded[docIndex.get(ds.units[u].doc)]++;
       row.units = sum2(coded);
       row.unit_share = row.units / ds.units.length;
-      row.test = homogeneityTest(coded, ds.docs.map(d => d.units), permutations, hashSeed(`${ds.by}|${ds.unit}|${cat.key}`));
+      // With overlap, a long highlight is one observation rather than one per unit it spans.
+      const spanned = ds.docs.map(d => found.filter(p => p.doc === d).reduce((n, p) => n + p.last - p.first, 0));
+      const [hits, totals] = overlap ? [row.passages_per_document, ds.docs.map((d, j) => d.units - spanned[j])] : [coded, ds.docs.map(d => d.units)];
+      row.test = homogeneityTest(hits, totals, permutations, hashSeed(`${ds.by}|${ds.unit}|${cat.key}`));
     }
     return row;
-  }).sort((a, b) => b.highlights - a.highlights || a.name.localeCompare(b.name));
+  }).sort((a, b) => b.passages - a.passages || b.highlights - a.highlights || a.name.localeCompare(b.name));
   const tested = rows.filter(r => r.test);
   bhAdjust(tested.map(r => r.test.p)).forEach((q, i) => { tested[i].test.q = q; });
   return {
-    total_highlights: total, uncategorized: ds.uncategorized, permutations,
+    total_highlights: total, total_passages: sum2(rows.map(r => r.passages)), uncategorized: ds.uncategorized, permutations,
     uneven_coders: new Set(ds.docs.map(d => popcount(d.present))).size > 1, rows,
   };
+}
+
+const words = s => s.split(/\s+/).length;
+const GENERIC_SPEAKER = /^(interviewer|interviewee|speaker|participant|moderator|facilitator)\b/i;
+
+/**
+ * Candidate quotes per category, one per passage, best first: passages more coders marked, then those with the document's
+ * most talkative speaker (normally the interviewee), then a single speaker, then quotable lengths.
+ * Uses the shortest highlight that is still a full thought. Speaker names are replaced so quotes can be shared.
+ */
+export function computeQuotes(ds) {
+  const mainSpeaker = new Map(ds.docs.map(d => {
+    const said = new Map();
+    for (const t of spoken(d, 0, d.content.length)) if (t.speaker) said.set(t.speaker, (said.get(t.speaker) || 0) + words(t.text));
+    return [d.id, [...said].sort((a, b) => b[1] - a[1])[0]?.[0]];
+  }));
+  const rank = q => [q.marked_by.length, q.speakers.includes(mainSpeaker.get(q.doc_id)), q.speakers.length < 2, q.words >= 12 && q.words <= 80].map(Number);
+  return Object.fromEntries(ds.cats.map(cat => [cat.key, passages(ds, cat.key).map(p => {
+    const options = p.marks.map(m => ({ m, parts: spoken(p.doc, m.start, m.end) })).filter(o => o.parts.length)
+      .map(o => ({ ...o, n: words(o.parts.map(t => t.text).join(' ')) })).sort((a, b) => a.n - b.n);
+    const best = options.find(o => o.n >= 8) || options.at(-1);
+    if (!best) return null;
+    const names = [...new Set(best.parts.map(t => t.speaker))];
+    return {
+      doc_id: p.doc.id, doc_title: p.doc.title, start: best.m.start, end: best.m.end, words: best.n,
+      speakers: names.filter(Boolean),
+      text: dialogue(best.parts, s => (GENERIC_SPEAKER.test(s) ? s : `Speaker ${names.indexOf(s) + 1}`)),
+      marked_by: ds.coders.filter((c, i) => p.coded & (1 << i)).map(c => c.name),
+    };
+  }).filter(Boolean).sort((a, b) => {
+    const ra = rank(a), rb = rank(b), i = ra.findIndex((v, k) => v !== rb[k]);
+    return i < 0 ? 0 : rb[i] - ra[i];
+  }).slice(0, MAX_QUOTES)]));
 }

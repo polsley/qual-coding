@@ -1096,32 +1096,103 @@ function methodsText(r) {
     `Coding by ${plural(r.coders.length, 'coder')} (${r.coders.map(c => c.name).join(', ')}) was compared across ${plural(r.documents.length, 'document')}, segmented into ${r.n_units} ${unit} units${settings.unit === 'character' ? ' (non-whitespace characters)' : settings.unit === 'turn' ? ' (all consecutive speech by one person until another person speaks)' : ''}.`,
     `Categories were ${by}. A unit counted as coded by a coder when one of their highlights in that category ${settings.unit === 'character' ? 'covered' : 'overlapped'} it; documents a coder did not code at all were treated as missing data for that coder.`,
   ];
+  if (irr?.overlap) out.push(`Because coders differed in how much surrounding conversation they highlighted, reliability was assessed on passages: highlights of the same category that shared a ${unit} were joined into one unit, which each coder either had or had not marked. ${unit[0].toUpperCase()}${unit.slice(1)}s outside any such passage remained separate units.`);
   if (irr) {
     const kName = irr.method === 'cohen' ? 'Cohen’s κ' : 'Fleiss’ κ';
     const n = irr.rows.length, good = irr.rows.filter(x => x.alpha >= 0.8).length, ok = irr.rows.filter(x => x.alpha >= 0.667 && x.alpha < 0.8).length;
     out.push(`Inter-rater reliability for each of ${n} ${n === 1 ? 'category' : 'categories'} was assessed with Krippendorff’s α (nominal, presence/absence of the category in each unit) and ${kName}${irr.independent_units ? ', with κ tested against zero using its asymptotic standard error under the null hypothesis' : ''}.` +
       (irr.bootstrap.used ? ` 95% confidence intervals are percentile intervals from ${irr.bootstrap.used} bootstrap resamples of units.` : ''));
-    out.push(`Pooled across categories, α = ${fmt(irr.pooled.alpha, 3)} and ${kName.split(' ')[0]} κ = ${fmt(irr.pooled.kappa?.kappa, 3)} (mean per-category α = ${fmt(irr.mean_alpha, 3)}); ${good} of ${n} categories reached α ≥ .800 and a further ${ok} reached .667 ≤ α < .800.`);
+    out.push(`Pooled across categories, α = ${fmt(irr.pooled.alpha, 3)} and ${kName.split(' ')[0]} κ = ${fmt(irr.pooled.kappa?.kappa, 3)} (mean per-category α = ${fmt(irr.mean_alpha, 3)}); ${good} of ${n} categories reached α ≥ .800 and a further ${ok} reached .667 ≤ α < .800.` +
+      (irr.overlap ? ` For comparison, α was ${fmt(irr.pooled.strict_alpha, 3)} when every ${unit} was compared separately, and averaged ${fmt(irr.pooled.chance_alpha, 3)} when each coder’s highlights were randomly repositioned within each document.` : ''));
   }
   if (co) {
     const sig = co.pairs.filter(p => p.q < 0.05).length;
-    out.push(`Co-occurrence of categories within units (a unit has a category if any coder applied it) was tested for each of ${plural(co.pairs.length, 'pair')} with Fisher’s exact test and Benjamini–Hochberg false-discovery-rate correction; ${plural(sig, 'pair')} had q < .05.`);
+    out.push(`Co-occurrence of categories within ${unit}s (counting a category as present if any coder applied it) was tested for each of ${plural(co.pairs.length, 'pair')} with Fisher’s exact test and Benjamini–Hochberg false-discovery-rate correction; ${plural(sig, 'pair')} had q < .05.`);
   }
   return out.join(' ');
+}
+
+// ---------- figures for papers (plain SVG, downloadable) ----------
+function svg(tag, attrs, ...kids) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  appendKids(el, kids);
+  return el;
+}
+const svgRoot = (w, ht, ...kids) => svg('svg', { xmlns: 'http://www.w3.org/2000/svg', viewBox: `0 0 ${w} ${ht}`, width: w, height: ht, 'font-family': 'Arial, Helvetica, sans-serif', 'font-size': 13, fill: '#222' },
+  svg('rect', { width: w, height: ht, fill: '#fff' }), ...kids);
+const FIG_LABEL = 240;
+const figLabel = (x, y) => svg('text', { x: FIG_LABEL - 10, y, 'text-anchor': 'end' }, trunc(x.name, 34));
+
+function barFigure(rows, showShared) {
+  const top = showShared ? 34 : 10, row = 24, w = 720, scale = (w - FIG_LABEL - 60) / rows[0].passages;
+  const legend = (x, fill, label) => [svg('rect', { x, y: 8, width: 12, height: 12, fill }), svg('text', { x: x + 18, y: 19 }, label)];
+  return svgRoot(w, top + rows.length * row + 8,
+    showShared && [legend(FIG_LABEL, '#2b5c9e', 'Marked by 2+ coders'), legend(FIG_LABEL + 170, '#a9c4e6', 'Marked by one coder')],
+    rows.map((x, i) => {
+      const y = top + i * row, shared = showShared ? x.passages_shared * scale : x.passages * scale;
+      return [figLabel(x, y + 15),
+        shared > 0 && svg('rect', { x: FIG_LABEL, y: y + 3, width: shared, height: 16, fill: '#2b5c9e' }),
+        showShared && x.passages > x.passages_shared && svg('rect', { x: FIG_LABEL + shared, y: y + 3, width: (x.passages - x.passages_shared) * scale, height: 16, fill: '#a9c4e6' }),
+        svg('text', { x: FIG_LABEL + x.passages * scale + 6, y: y + 15 }, String(x.passages))];
+    }));
+}
+
+function heatFigure(rows, docs) {
+  const top = 28, row = 24, col = 48, max = Math.max(...rows.flatMap(x => x.passages_per_document));
+  const mix = (a, b, t) => Math.round(a + (b - a) * t);
+  return svgRoot(FIG_LABEL + docs.length * col + 10, top + rows.length * row + 8,
+    docs.map((d, j) => svg('text', { x: FIG_LABEL + j * col + col / 2, y: 18, 'text-anchor': 'middle', 'font-weight': 'bold' }, d.label)),
+    rows.map((x, i) => [figLabel(x, top + i * row + 16), x.passages_per_document.map((v, j) => {
+      const t = v / max, at = { x: FIG_LABEL + j * col, y: top + i * row };
+      return [svg('rect', { ...at, width: col - 2, height: row - 2, fill: v ? `rgb(${mix(222, 43, t)},${mix(233, 92, t)},${mix(246, 158, t)})` : '#f5f5f5' }),
+        svg('text', { x: at.x + col / 2 - 1, y: at.y + 16, 'text-anchor': 'middle', fill: t > 0.55 ? '#fff' : v ? '#222' : '#777' }, String(v))];
+    })]));
+}
+
+function saveAs(blob, name) {
+  const url = URL.createObjectURL(blob);
+  h('a', { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+async function saveFigure(fig, name, type) {
+  const blob = new Blob([new XMLSerializer().serializeToString(fig)], { type: 'image/svg+xml' });
+  if (type === 'svg') return saveAs(blob, `${name}.svg`);
+  const url = URL.createObjectURL(blob), img = new Image();
+  img.src = url;
+  await img.decode();
+  const scale = 3, canvas = h('canvas', { width: fig.getAttribute('width') * scale, height: fig.getAttribute('height') * scale });
+  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+  URL.revokeObjectURL(url);
+  saveAs(await new Promise(r => canvas.toBlob(r, 'image/png')), `${name}.png`);
+}
+
+// Copies an element with its formatting. Works over plain http too, where navigator.clipboard is unavailable.
+function copyRich(el) {
+  const box = h('div', { style: { position: 'fixed', left: '-9999px', background: '#fff', color: '#000' } }, el);
+  document.body.append(box);
+  const sel = getSelection(), range = document.createRange();
+  range.selectNodeContents(box);
+  sel.removeAllRanges();
+  sel.addRange(range);
+  const ok = document.execCommand('copy');
+  sel.removeAllRanges();
+  box.remove();
+  toast(ok ? 'Copied' : 'Copying was blocked by the browser', ok);
 }
 
 function countsText(r) {
   const { counts, settings } = r, nDocs = r.documents.length, [first] = counts.rows;
   const word = settings.by === 'theme' ? 'theme' : settings.by === 'tagname' ? 'tag' : 'code';
-  const item = x => `${x.name} (n = ${x.highlights}, ${pct(x.share)}; ${x.documents} of ${plural(nDocs, 'document')})`;
+  const item = x => `${x.name} (${plural(x.passages, 'passage')}; ${x.documents} of ${plural(nDocs, 'document')})`;
   const list = xs => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
   const top = counts.rows.slice(0, 3), everywhere = counts.rows.filter(x => x.documents === nDocs);
-  const out = [`Across ${plural(nDocs, 'document')}, ${plural(r.coders.length, 'coder')} applied ${plural(counts.rows.length, word)} in ${plural(counts.total_highlights, 'highlight')}.`,
+  const out = [`Across ${plural(nDocs, 'document')}, ${plural(r.coders.length, 'coder')} applied ${plural(counts.rows.length, word)} to ${plural(counts.total_passages, 'coded passage')}, counting a passage once per ${word} however many coders marked it.`,
     top.length > 1 ? `The most frequently applied were ${list(top.map(item))}.` : `The only ${word} applied was ${item(first)}.`];
   if (nDocs > 1) {
     out.push(`${everywhere.length} of ${plural(counts.rows.length, word)} appeared in every document.`);
     const tested = counts.rows.filter(x => x.test), differ = tested.filter(x => x.test.q < 0.05);
-    if (tested.length) out.push(`The share of ${UNIT_LABEL[settings.unit]}s coded differed across documents for ${differ.length} of ${plural(tested.length, word)} tested (chi-square with ${counts.permutations.toLocaleString()} permutations, Benjamini–Hochberg q < .05)${differ.length ? `: ${list(differ.map(x => `${x.name} (V = ${fmt(x.test.v)}, q ${x.test.q < 0.001 ? '< .001' : '= ' + fmtP(x.test.q)})`))}` : ''}.`);
+    if (tested.length) out.push(`${settings.overlap ? 'How often passages occurred, relative to the length of each conversation,' : `The share of ${UNIT_LABEL[settings.unit]}s coded`} differed across documents for ${differ.length} of ${plural(tested.length, word)} tested (chi-square with ${counts.permutations.toLocaleString()} permutations, Benjamini–Hochberg q < .05)${differ.length ? `: ${list(differ.map(x => `${x.name} (V = ${fmt(x.test.v)}, q ${x.test.q < 0.001 ? '< .001' : '= ' + fmtP(x.test.q)})`))}` : ''}.`);
   }
   return out.join(' ');
 }
@@ -1129,8 +1200,8 @@ function countsText(r) {
 async function analysisView() {
   const opts = await GET('/analysis/options');
   const st = analysisState ||= {
-    by: 'code', unit: 'turn', bootstrap: 1000, coders: null, docs: null, result: null, query: null,
-    hideSingle: false, onlyCo: true, onlySig: false, open: new Set(),
+    by: 'code', unit: 'turn', overlap: true, bootstrap: 1000, coders: null, docs: null, result: null, query: null,
+    quoteOpen: null, hideSingle: false, onlyCo: true, onlySig: false, open: new Set(),
   };
   if (!opts.codes && st.by !== 'tagname' && !st.result) st.by = 'tagname';
   const coderSel = new Set((st.coders ?? opts.coders.map(c => c.id)).filter(id => opts.coders.some(c => c.id === id)));
@@ -1155,7 +1226,7 @@ async function analysisView() {
   async function run() {
     if (!docSel.size) return toast('Select at least one document');
     if (!coderSel.size) return toast('Select at least one coder');
-    const q = new URLSearchParams({ by: st.by, unit: st.unit, bootstrap: st.bootstrap, coders: [...coderSel].join(','), docs: [...docSel].join(',') });
+    const q = new URLSearchParams({ by: st.by, unit: st.unit, overlap: st.overlap ? 1 : 0, bootstrap: st.bootstrap, coders: [...coderSel].join(','), docs: [...docSel].join(',') });
     setKids(out, h('div', { class: 'empty' }, 'Computing…'));
     try {
       st.result = await GET('/analysis?' + q);
@@ -1174,7 +1245,9 @@ async function analysisView() {
         radio('by', 'theme', 'Top-level themes', 'sub-codes rolled up into their parent'),
         radio('by', 'tagname', 'Identical tag names', 'before a codebook exists')),
       h('div', { class: 'setting' }, h('strong', {}, 'Unit of analysis'), unitSel,
-        h('span', { class: 'muted small' }, 'A unit counts as coded when a highlight overlaps any part of it. A speaker turn is everything one person says until someone else speaks, even across many timestamped lines.')),
+        h('span', { class: 'muted small' }, 'A unit counts as coded when a highlight overlaps any part of it. A speaker turn is everything one person says until someone else speaks, even across many timestamped lines.'),
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: st.overlap, onchange: e => { st.overlap = e.target.checked; } }), 'Treat overlapping highlights as agreement'),
+        h('span', { class: 'muted small' }, 'If one coder marks part of an exchange and another marks all of it with the same code, that is one shared passage, even across speakers. The strict score is shown alongside. Does not apply to character units.')),
       h('div', { class: 'setting' }, h('strong', {}, 'Bootstrap 95% CIs'), bootSel),
       h('div', { class: 'setting' }, h('strong', {}, 'Coders'),
         checkList(opts.coders, coderSel, c => `(${plural(c.annotations, 'highlight')}, ${plural(c.documents, 'doc')})`, 'coders')),
@@ -1203,14 +1276,16 @@ async function analysisView() {
           irr && ['Pooled α', fmt(irr.pooled.alpha), alphaClass(irr.pooled.alpha)],
           irr && ['Mean α', fmt(irr.mean_alpha), alphaClass(irr.mean_alpha)],
           irr && [`Pooled ${irr.method === 'cohen' ? 'Cohen' : 'Fleiss'} κ`, fmt(irr.pooled.kappa?.kappa)],
-          irr && ['Pairwise agreement', pct(irr.pooled.agreement)]]
+          irr && ['Positive agreement', pct(irr.pooled.positive_agreement)],
+          irr?.overlap && ['α, strict (unit by unit)', fmt(irr.pooled.strict_alpha)],
+          irr?.overlap && ['α, random placement', fmt(irr.pooled.chance_alpha)]]
           .filter(Boolean).map(([label, value, cls]) => h('div', { class: 'stat-card ' + (cls || '') }, h('div', { class: 'value' }, value), h('div', { class: 'label' }, label)))),
       notes.length > 0 && h('ul', { class: 'notes' }, notes.map(n => h('li', {}, n))),
       r.settings.unit === 'turn' && h('details', { class: 'card' }, h('summary', {}, 'How the documents were split'),
         h('p', { class: 'muted small' }, 'Check the speaker names here. A misspelled name counts as a different person and splits a turn.'),
         r.documents.map(d => h('p', { class: 'small' }, h('strong', {}, d.title), `: ${plural(d.units, 'unit')}`,
           d.speakers?.length > 0 && ` · ${d.speakers.map(s => `${s.name} (${plural(s.turns, 'turn')})`).join(', ')}`))),
-      r.counts.rows.length > 0 && countsSection(r, qs),
+      r.counts.rows.length > 0 && [paperSection(r), figuresSection(r), countsSection(r, qs)],
       irr && irr.rows.length > 0 && irrSection(r, qs),
       coSection(r, qs),
       h('section', { class: 'card methods' },
@@ -1220,9 +1295,70 @@ async function analysisView() {
         h('p', { class: 'muted small' }, 'Thresholds: Krippendorff (2004) recommends α ≥ .800 for reliable conclusions and α ≥ .667 for tentative ones. κ labels follow Landis & Koch (1977). The κ p-value only tests whether agreement beats chance, which is a low bar; the confidence interval is more informative.')));
   }
 
+  const quoteId = q => `${q.doc_id}:${q.start}:${q.end}`;
+  const quoteChoices = () => JSON.parse(localStorage.qcQuotes || '{}');
+
+  function paperSection(r) {
+    const choices = quoteChoices(), nDocs = r.documents.length, info = x => r.codebook[x.key] || { theme: '', definition: '' };
+    const label = q => r.documents.find(d => d.id === q.doc_id).label;
+    const chosen = x => {
+      const list = r.quotes[x.key] || [], id = choices[x.key];
+      return id === 'none' ? null : list.find(q => quoteId(q) === id) || list[0] || null;
+    };
+    const choose = (x, id) => {
+      localStorage.qcQuotes = JSON.stringify({ ...quoteChoices(), [x.key]: id });
+      st.quoteOpen = null;
+      renderResults();
+    };
+    const themeSize = new Map();
+    r.counts.rows.forEach(x => { const t = info(x).theme || x.name; themeSize.set(t, (themeSize.get(t) || 0) + x.passages); });
+    const themeKey = x => info(x).theme || x.name;
+    const rows = [...r.counts.rows].sort((a, b) => themeSize.get(themeKey(b)) - themeSize.get(themeKey(a)) || themeKey(a).localeCompare(themeKey(b)) || b.passages - a.passages);
+    const hasTheme = rows.some(x => info(x).theme), hasDef = rows.some(x => info(x).definition);
+    const head = [hasTheme && 'Theme', r.settings.by === 'theme' ? 'Theme' : r.settings.by === 'tagname' ? 'Tag' : 'Code', hasDef && 'Definition', 'Passages', 'Interviews', 'Example quote'].filter(Boolean);
+    const cells = x => [hasTheme && info(x).theme, x.name, hasDef && info(x).definition, String(x.passages), `${x.documents} of ${nDocs}`].filter(v => v !== false);
+    const quoteText = q => (q ? `“${q.text}” (${label(q)})` : '');
+    const copy = () => {
+      const cell = { border: '1px solid #999', padding: '4px 6px', 'vertical-align': 'top', 'text-align': 'left' };
+      copyRich(h('table', { style: { 'border-collapse': 'collapse', font: '10pt "Times New Roman", serif' } },
+        h('tr', {}, head.map(t => h('th', { style: cell }, t))),
+        rows.map(x => h('tr', {}, [...cells(x), quoteText(chosen(x))].map(t => h('td', { style: cell }, t))))));
+    };
+    return h('section', { class: 'card' },
+      h('div', { class: 'col-head' }, h('h3', {}, 'Codebook table for the paper'), h('button', { class: 'small', onclick: copy }, 'Copy for Word')),
+      h('p', { class: 'muted small' }, 'Quotes marked by more coders are suggested first, then those from whoever talks most in the interview. Timestamps are removed and speaker names replaced, but names mentioned in the conversation are not, so check each quote before publishing. Interviews assumes one interview per document.',
+        r.unused_codes.length > 0 && ` Not shown because nobody applied them: ${r.unused_codes.join(', ')}.`),
+      h('div', { class: 'table-wrap' }, h('table', { class: 'stats paper' },
+        h('thead', {}, h('tr', {}, head.map(t => h('th', {}, t)))),
+        h('tbody', {}, rows.map(x => {
+          const list = r.quotes[x.key] || [], q = chosen(x), open = st.quoteOpen === x.key;
+          return [h('tr', {}, cells(x).map(t => h('td', {}, t)),
+            h('td', {}, h('div', { class: 'quote' }, quoteText(q)),
+              list.length > 0 && h('button', { class: 'link small', onclick: () => { st.quoteOpen = open ? null : x.key; renderResults(); } }, open ? 'Close' : `Choose quote (${list.length})`))),
+          open && h('tr', { class: 'detail' }, h('td', { colspan: String(head.length) }, h('div', { class: 'disagreements' },
+            list.map(o => h('div', { class: 'excerpt', style: { '--c': x.color || '#cccccc' } }, h('blockquote', {}, o.text),
+              h('div', { class: 'meta small' }, h('button', { class: 'small', disabled: o === q, onclick: () => choose(x, quoteId(o)) }, o === q ? 'In use' : 'Use this'),
+                h('a', { href: `#/doc/${o.doc_id}?start=${o.start}&end=${o.end}` }, `${label(o)}: ${o.doc_title}`), o.speakers.length > 0 && ` · said by ${o.speakers.join(', ')}`, ` · marked by ${o.marked_by.join(', ')}`))),
+            h('button', { class: 'small', onclick: () => choose(x, 'none') }, 'Leave the quote blank'))))];
+        })))),
+      h('details', {}, h('summary', {}, 'Interview labels (keep private)'), r.documents.map(d => h('p', { class: 'small' }, `${d.label} = ${d.title}`))));
+  }
+
+  function figuresSection(r) {
+    const rows = r.counts.rows.slice(0, 30), cut = r.counts.rows.length - rows.length;
+    const figure = (title, name, fig) => h('div', { class: 'figure' },
+      h('div', { class: 'col-head' }, h('strong', {}, title), h('div', { class: 'row' },
+        h('button', { class: 'small', onclick: () => saveFigure(fig, name, 'png') }, 'PNG'), h('button', { class: 'small', onclick: () => saveFigure(fig, name, 'svg') }, 'SVG'))),
+      h('div', { class: 'table-wrap' }, fig));
+    return h('section', { class: 'card' }, h('h3', {}, 'Figures'),
+      cut > 0 && h('p', { class: 'muted small' }, `Showing the 30 most frequent; ${cut} more are in the tables.`),
+      figure('Coded passages', 'code-frequencies', barFigure(rows, r.coders.length > 1)),
+      r.documents.length > 1 && figure('Coded passages by interview', 'codes-by-interview', heatFigure(rows, r.documents)));
+  }
+
   function countsSection(r, qs) {
     const { counts } = r, unit = UNIT_LABEL[r.settings.unit], nDocs = r.documents.length;
-    const max = counts.rows[0].highlights, hasUnits = r.settings.unit !== 'character', tested = counts.rows.some(x => x.test);
+    const max = counts.rows[0].passages, hasUnits = r.settings.unit !== 'character', tested = counts.rows.some(x => x.test);
     const name = x => h('td', {}, dot(x.color || '#cccccc'), ' ', x.name);
     const n = (...v) => h('td', { class: 'num' }, ...v);
     const table = (head, rows) => h('div', { class: 'table-wrap' }, h('table', { class: 'stats' }, h('thead', {}, h('tr', {}, head)), h('tbody', {}, rows)));
@@ -1231,23 +1367,21 @@ async function analysisView() {
       h('div', { class: 'col-head' }, h('h3', {}, 'Code counts'),
         h('a', { class: 'button small', href: 'api/analysis/counts.csv?' + qs }, 'Download CSV')),
       table([
-        th('Category'), th('Highlights'), th(''), th('% of highlights'),
+        th('Category'), th('Passages', 'Overlapping highlights count once, whoever made them'), th(''), r.coders.length > 1 && th('Marked by 2+', 'Passages marked by at least two coders'), th('Highlights'),
         hasUnits && [th(`${unit[0].toUpperCase()}${unit.slice(1)}s`, `Distinct ${unit}s coded by anyone`), th(`% of ${unit}s`)],
-        th('Documents'), nDocs > 1 && th('Mean (SD) per doc', 'Highlights per document'),
+        th('Documents'), nDocs > 1 && th('Highlights per doc, mean (SD)', 'Highlights per document'),
         r.coders.length > 1 && r.coders.map(c => th(c.name, `Highlights by ${c.name}`)),
-        tested && [th('V', 'Cramér’s V: how much the share of coded units differs between documents (0 = not at all)'), th('q', 'Permutation test of equal shares across documents, Benjamini–Hochberg corrected')],
-      ], counts.rows.map(x => h('tr', {}, name(x), n(String(x.highlights)),
-        h('td', { class: 'bar-cell' }, h('div', { class: 'bar', style: { '--c': x.color || '#cccccc', width: `${(100 * x.highlights) / max}%` } })),
-        n(pct(x.share)), hasUnits && [n(String(x.units)), n(pct(x.unit_share))], n(`${x.documents} / ${nDocs}`),
+        tested && [th('V', 'Cramér’s V: how much the rate of use differs between documents (0 = not at all)'), th('q', 'Permutation test of equal rates across documents, Benjamini–Hochberg corrected')],
+      ], counts.rows.map(x => h('tr', {}, name(x), n(String(x.passages)),
+        h('td', { class: 'bar-cell' }, h('div', { class: 'bar', style: { '--c': x.color || '#cccccc', width: `${(100 * x.passages) / max}%` } })),
+        r.coders.length > 1 && n(String(x.passages_shared)), n(String(x.highlights)), hasUnits && [n(String(x.units)), n(pct(x.unit_share))], n(`${x.documents} / ${nDocs}`),
         nDocs > 1 && n(`${fmt(x.mean_per_document, 1)} (${fmt(x.sd_per_document, 1)})`),
         r.coders.length > 1 && x.per_coder.map(v => n(String(v))),
         tested && [n(fmt(x.test?.v)), n(fmtP(x.test?.q))]))),
-      h('p', { class: 'muted small' }, `Highlights are counted per coder, so a passage two people coded counts twice; ${hasUnits ? `the ${unit} columns count it once` : 'the same coder’s exact duplicates count once'}.`,
+      h('p', { class: 'muted small' }, 'Use passages when reporting how often something came up: a passage two people coded counts once. Highlights count it twice.',
         counts.uncategorized > 0 && ` ${plural(counts.uncategorized, 'highlight')} not in any code ${counts.uncategorized === 1 ? 'is' : 'are'} left out.`,
         tested && ' q < .05 suggests a category is used more in some documents than others.',
         tested && counts.uneven_coders && ' Your documents were not all coded by the same number of people, which can create such differences by itself.'),
-      nDocs > 1 && h('details', {}, h('summary', {}, 'Highlights by document'),
-        table([th('Category'), r.documents.map(d => th(d.title))], counts.rows.map(x => h('tr', {}, name(x), x.per_document.map(v => n(String(v))))))),
       h('div', { class: 'methods' },
         h('div', { class: 'col-head' }, h('strong', {}, 'Results summary'),
           h('button', { class: 'small', onclick: async () => { await navigator.clipboard.writeText(countsText(r)); toast('Copied', true); } }, 'Copy')),
@@ -1257,7 +1391,7 @@ async function analysisView() {
   function irrSection(r, qs) {
     const irr = r.irr;
     const rows = irr.rows.filter(x => !st.hideSingle || x.coders_using >= 2);
-    const ncols = 10 + r.coders.length;
+    const ncols = 11 + r.coders.length;
     const kName = irr.method === 'cohen' ? 'Cohen’s κ' : 'Fleiss’ κ';
     return h('section', { class: 'card' },
       h('div', { class: 'col-head' }, h('h3', {}, 'Inter-rater reliability'),
@@ -1268,9 +1402,9 @@ async function analysisView() {
         h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: st.hideSingle, onchange: e => { st.hideSingle = e.target.checked; renderResults(); } }), 'Hide categories only one coder used')),
       h('div', { class: 'table-wrap' }, h('table', { class: 'stats' },
         h('thead', {}, h('tr', {},
-          h('th', {}, 'Category'), h('th', { title: `Units (with 2+ coders) coded by anyone / all units` }, 'Units coded'),
+          h('th', {}, 'Category'), h('th', { title: `${irr.overlap ? 'Passages' : 'Units'} marked by at least two coders / marked by anyone, in documents with 2+ coders` }, irr.overlap ? 'Passages matched' : 'Units matched'),
           r.coders.map(c => h('th', { title: `Share of units ${c.name} coded with this category` }, c.name)),
-          h('th', {}, 'Agreement'), h('th', {}, kName), h('th', { title: 'H0: κ = 0' }, 'p'), h('th', { title: kName + ' bootstrap 95% CI' }, 'κ 95% CI'),
+          h('th', { title: 'When one coder applied the category, how often another did too' }, 'Positive agreement'), h('th', { title: 'Includes units nobody coded, so it is high for rare categories' }, 'Overall agreement'), h('th', {}, kName), h('th', { title: 'H0: κ = 0' }, 'p'), h('th', { title: kName + ' bootstrap 95% CI' }, 'κ 95% CI'),
           h('th', {}, 'Krippendorff’s α'), h('th', {}, 'α 95% CI'), h('th', { title: 'Share of bootstrap resamples with α below .667' }, 'P(α < .667)'),
           h('th', {}, 'Disagreements'))),
         h('tbody', {}, rows.map(x => {
@@ -1278,13 +1412,14 @@ async function analysisView() {
           return [
             h('tr', { class: 'clickable' + (open ? ' open' : ''), onclick: () => { open ? st.open.delete(x.key) : st.open.add(x.key); renderResults(); } },
               h('td', {}, dot(x.color || '#cccccc'), ' ', x.name),
-              h('td', { class: 'num' }, `${x.units_coded} / ${x.units}`),
+              h('td', { class: 'num' }, `${x.units_matched} / ${x.units_coded}`),
               x.per_coder.map(c => h('td', { class: 'num' }, pct(c.rate))),
+              h('td', { class: 'num' }, pct(x.positive_agreement)),
               h('td', { class: 'num' }, pct(x.agreement)),
               h('td', { class: 'num' }, fmt(x.kappa?.kappa), x.kappa?.kappa != null && h('div', { class: 'muted tiny' }, kappaLabel(x.kappa.kappa))),
               h('td', { class: 'num' }, fmtP(x.kappa?.p)),
               h('td', { class: 'num' }, x.ci?.kappa ? `${fmt(x.ci.kappa[0])} – ${fmt(x.ci.kappa[1])}` : '—'),
-              h('td', { class: 'num' }, h('span', { class: 'alpha ' + alphaClass(x.alpha) }, fmt(x.alpha))),
+              h('td', { class: 'num' }, h('span', { class: 'alpha ' + alphaClass(x.alpha) }, fmt(x.alpha)), irr.overlap && h('div', { class: 'muted tiny' }, `strict ${fmt(x.strict_alpha)}`)),
               h('td', { class: 'num' }, x.ci?.alpha ? `${fmt(x.ci.alpha[0])} – ${fmt(x.ci.alpha[1])}` : '—'),
               h('td', { class: 'num' }, x.ci?.alpha_below_667 == null ? '—' : pct(x.ci.alpha_below_667)),
               h('td', { class: 'num' }, x.disagreements, ' ', h('span', { class: 'muted' }, open ? '▾' : '▸'))),
@@ -1293,16 +1428,16 @@ async function analysisView() {
         }),
         h('tr', { class: 'pooled' },
           h('td', {}, 'All categories (pooled)'), h('td', {}), r.coders.map(() => h('td', {})),
-          h('td', { class: 'num' }, pct(irr.pooled.agreement)), h('td', { class: 'num' }, fmt(irr.pooled.kappa?.kappa)),
+          h('td', { class: 'num' }, pct(irr.pooled.positive_agreement)), h('td', { class: 'num' }, pct(irr.pooled.agreement)), h('td', { class: 'num' }, fmt(irr.pooled.kappa?.kappa)),
           h('td', { class: 'num' }, fmtP(irr.pooled.kappa?.p)), h('td', {}),
-          h('td', { class: 'num' }, h('span', { class: 'alpha ' + alphaClass(irr.pooled.alpha) }, fmt(irr.pooled.alpha))),
+          h('td', { class: 'num' }, h('span', { class: 'alpha ' + alphaClass(irr.pooled.alpha) }, fmt(irr.pooled.alpha)), irr.overlap && h('div', { class: 'muted tiny' }, `strict ${fmt(irr.pooled.strict_alpha)}`)),
           h('td', {}), h('td', {}), h('td', {}))))),
-      h('p', { class: 'muted small' }, 'Click a row to read the units where coders disagreed. Pooled p-values treat every unit × category pair as independent, so read them cautiously.'));
+      h('p', { class: 'muted small' }, irr.overlap && 'Matching passages is more lenient than comparing unit by unit, so report the strict α too (the methods summary does). ', 'Click a row to read the units where coders disagreed. Pooled p-values treat every unit × category pair as independent, so read them cautiously.'));
   }
 
   function disagreementList(x, r) {
     if (!x.examples.length) return h('p', { class: 'muted' }, 'No disagreements: every unit was coded the same way by all coders who coded that document.');
-    const unitWord = r.settings.unit === 'character' ? 'characters' : 'units';
+    const unitWord = r.settings.unit === 'character' ? 'characters' : r.irr.overlap ? 'passages' : 'units';
     return h('div', { class: 'disagreements' },
       h('p', { class: 'muted small' }, x.disagreements > x.examples.length
         ? `Showing the first ${x.examples.length} disagreements (${x.disagreements} ${unitWord} in total).`
@@ -1323,7 +1458,7 @@ async function analysisView() {
     return h('section', { class: 'card' },
       h('div', { class: 'col-head' }, h('h3', {}, 'Code co-occurrence'),
         h('a', { class: 'button small', href: 'api/analysis/cooccurrence.csv?' + qs }, 'Download CSV')),
-      h('p', { class: 'muted small' }, `A ${UNIT_LABEL[r.settings.unit]} has a category if any selected coder applied it there. Lift > 1 means the two categories appear together more often than expected by chance; p is Fisher’s exact test and q is the Benjamini–Hochberg corrected value across all ${co.pairs.length} pairs.`),
+      h('p', { class: 'muted small' }, `A ${UNIT_LABEL[r.settings.unit]} has a category if any selected coder applied it there. Lift > 1 means the two categories appear together more often than expected by chance; p is Fisher’s exact test and q is the Benjamini–Hochberg corrected value across all ${co.pairs.length} pairs. Highlights spanning several ${UNIT_LABEL[r.settings.unit]}s count in each one, which makes p-values look stronger than they are, so treat this as exploratory.`),
       co.pairs.length === 0 ? h('p', { class: 'muted' }, 'Need at least two categories to compare.') : [
         h('div', { class: 'row small' },
           h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: st.onlyCo, onchange: e => { st.onlyCo = e.target.checked; renderResults(); } }), 'Only pairs that co-occur'),
